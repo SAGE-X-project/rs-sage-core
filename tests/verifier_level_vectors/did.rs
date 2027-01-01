@@ -1,12 +1,12 @@
 //! The suite `did`, with the card vectors.
 
-use crate::http_signatures::receiver;
+use crate::http_signatures::Receiver;
 use crate::input::{bytes, key_pair, list, text, time, unusable, Unusable};
-use crate::{differ, note, refused, reproduced, Outcome, Vector, Verdict};
+use crate::{differ, note, refused, refused_with, reproduced, Outcome, Vector, Verdict};
 use http::Request;
 use sage_crypto_core::crypto::KeyType;
 use sage_crypto_core::did::{self, A2AAgentCard, CardMetadata, KeyEntry, Record};
-use sage_crypto_core::rfc9421::{HttpSigner, VerifyOptions};
+use sage_crypto_core::rfc9421::{Expect, HttpSigner, ReceivedSignature};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -51,13 +51,7 @@ fn did_record(v: &Vector) -> Result<Outcome, Unusable> {
     let wanted = did::Did::parse(&record.did).map_err(|e| unusable(e.to_string()))?;
     let agent = did::evaluate(&wanted, &record, 1, 1);
     if v.is_reject() {
-        let code = text(&v.output, "code")?;
-        return Ok(match agent {
-            Err(e) if e.reason().as_str() != code => {
-                Outcome::Fail(format!("refused with {}, want {code}", e.reason()))
-            }
-            other => refused(other.map(|_| ()).map_err(|e| e.detail().into())),
-        });
+        return refused_with(text(&v.output, "code")?, agent.map(|_| ()));
     }
     let mut out = Vec::new();
     match agent {
@@ -166,8 +160,13 @@ fn did_compare(v: &Vector) -> Result<Outcome, Unusable> {
         .with_key_id(b)
         .sign_request(message, None)
         .map_err(|e| unusable(e.to_string()))?;
-    let options = VerifyOptions::strict_request().expected_did(a);
-    let verdict = receiver(&key).verify_request_with(&signed, None, &options);
+    let created = ReceivedSignature::parse(signed.headers(), None)
+        .ok()
+        .and_then(|signature| signature.params().created)
+        .ok_or_else(|| unusable("the signer wrote no created"))?;
+    let expected = did::Did::parse(a).map_err(|e| unusable(e.to_string()))?;
+    let verdict =
+        Receiver::new(&key, created)?.request(&signed, b"", &Expect::from_signer(expected));
     note(&mut out, "comparison of the expected DID", verdict);
     Ok(reproduced(out))
 }

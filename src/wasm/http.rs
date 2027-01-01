@@ -5,7 +5,7 @@
 //! of JavaScript object plumbing; bodies as byte arrays.
 
 use super::*;
-use crate::rfc9421::{HttpSigner, HttpVerifier, VerifyOptions};
+use crate::rfc9421::HttpSigner;
 use std::collections::BTreeMap;
 
 fn headers_from_json(json: &str) -> WasmResult<BTreeMap<String, String>> {
@@ -84,7 +84,7 @@ pub struct WasmHttpSigner {
 
 #[wasm_bindgen]
 impl WasmHttpSigner {
-    /// Create a signer; `keyId` defaults to the key id, set the DID with `setKeyId`.
+    /// Create a signer. Set the DID of the agent with `setKeyId` before you sign.
     #[wasm_bindgen(constructor)]
     pub fn new(keypair: &WasmKeyPair) -> WasmHttpSigner {
         WasmHttpSigner {
@@ -144,120 +144,6 @@ impl WasmHttpSigner {
     }
 }
 
-/// Verifies requests and responses against one public key.
-#[wasm_bindgen]
-pub struct WasmHttpVerifier {
-    inner: HttpVerifier,
-}
-
-/// Verification policy for the WASM verifier.
-#[wasm_bindgen]
-#[derive(Debug, Clone, Default)]
-pub struct WasmVerifyOptions {
-    /// Strict sage-spec policy
-    pub strict: bool,
-    /// Skip the freshness check (archived messages)
-    #[wasm_bindgen(js_name = ignoreAge)]
-    pub ignore_age: bool,
-    /// Skip the replay check
-    #[wasm_bindgen(js_name = disableReplayCheck)]
-    pub disable_replay_check: bool,
-    expected_did: Option<String>,
-}
-
-#[wasm_bindgen]
-impl WasmVerifyOptions {
-    /// Default options
-    #[wasm_bindgen(constructor)]
-    pub fn new() -> WasmVerifyOptions {
-        Self::default()
-    }
-
-    /// Bind the signer's DID.
-    #[wasm_bindgen(setter, js_name = expectedDid)]
-    pub fn set_expected_did(&mut self, did: Option<String>) {
-        self.expected_did = did;
-    }
-
-    /// The bound DID.
-    #[wasm_bindgen(getter, js_name = expectedDid)]
-    pub fn expected_did(&self) -> Option<String> {
-        self.expected_did.clone()
-    }
-
-    fn to_options(&self, response: bool) -> VerifyOptions {
-        let mut o = if self.strict {
-            if response {
-                VerifyOptions::strict_response()
-            } else {
-                VerifyOptions::strict_request()
-            }
-        } else {
-            VerifyOptions::default()
-        };
-        if self.ignore_age {
-            o = o.without_age_check();
-        }
-        o.disable_replay_check = self.disable_replay_check;
-        o.expected_did = self.expected_did.clone();
-        o
-    }
-}
-
-#[wasm_bindgen]
-impl WasmHttpVerifier {
-    /// Create a verifier with an in-memory replay guard.
-    #[wasm_bindgen(constructor)]
-    pub fn new(public_key: &WasmPublicKey) -> WasmHttpVerifier {
-        WasmHttpVerifier {
-            inner: HttpVerifier::new(public_key.inner.clone()),
-        }
-    }
-
-    /// Verify a request; `headersJson` must include the signature headers.
-    #[wasm_bindgen(js_name = verifyRequest)]
-    pub fn verify_request(
-        &self,
-        method: &str,
-        url: &str,
-        headers_json: &str,
-        body: &[u8],
-        options: Option<WasmVerifyOptions>,
-    ) -> WasmResult<()> {
-        let req = build_request(method, url, &headers_from_json(headers_json)?, body)?;
-        let opts = options.unwrap_or_default().to_options(false);
-        self.inner
-            .verify_request_with(&req, Some(body), &opts)
-            .map_err(Into::into)
-    }
-
-    /// Verify a response against the request it answers.
-    #[wasm_bindgen(js_name = verifyResponse)]
-    #[allow(clippy::too_many_arguments)]
-    pub fn verify_response(
-        &self,
-        request_method: &str,
-        request_url: &str,
-        request_headers_json: &str,
-        status: u16,
-        response_headers_json: &str,
-        body: &[u8],
-        options: Option<WasmVerifyOptions>,
-    ) -> WasmResult<()> {
-        let req = build_request(
-            request_method,
-            request_url,
-            &headers_from_json(request_headers_json)?,
-            &[],
-        )?;
-        let resp = build_response(status, &headers_from_json(response_headers_json)?, body)?;
-        let opts = options.unwrap_or_default().to_options(true);
-        self.inner
-            .verify_response(&resp, &req, Some(body), &opts)
-            .map_err(Into::into)
-    }
-}
-
 /// `Content-Digest` header value for a body.
 #[wasm_bindgen(js_name = contentDigest)]
 pub fn content_digest(body: &[u8]) -> String {
@@ -267,59 +153,17 @@ pub fn content_digest(body: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::did::Did;
+    use crate::rfc9421::{verifier_for_tests, Expect};
 
-    #[test]
-    fn request_round_trip_over_json_headers() {
-        let kp = WasmKeyPair::generate_ed25519().unwrap();
-        let mut signer = WasmHttpSigner::new(&kp);
-        signer.set_key_id("did:sage:ethereum:0x1234");
-        let body = br#"{"hello":"world"}"#;
-        let headers = r#"{"content-type":"application/json"}"#;
-        let added = signer
-            .sign_request("POST", "https://example.com/api?x=1", headers, body)
-            .unwrap();
-        let added: BTreeMap<String, String> = serde_json::from_str(&added).unwrap();
-        assert!(added.contains_key("content-digest"));
-        assert!(added.contains_key("signature-input"));
-        assert!(added.contains_key("signature"));
+    const DID: &str = "did:sage:ethereum:0x1234";
+    const URL: &str = "https://example.com/api?x=1";
+    const HEADERS: &str = r#"{"content-type":"application/json"}"#;
 
-        let mut all: BTreeMap<String, String> = serde_json::from_str(headers).unwrap();
-        all.extend(added);
-        let all_json = serde_json::to_string(&all).unwrap();
-
-        let verifier = WasmHttpVerifier::new(&kp.get_public_key());
-        let mut opts = WasmVerifyOptions::new();
-        opts.strict = true;
-        opts.set_expected_did(Some("did:sage:ethereum:0x1234".into()));
-        verifier
-            .verify_request(
-                "POST",
-                "https://example.com/api?x=1",
-                &all_json,
-                body,
-                Some(opts),
-            )
-            .unwrap();
-
-        // Tampered body fails
-        let mut opts = WasmVerifyOptions::new();
-        opts.disable_replay_check = true;
-        assert!(verifier
-            .verify_request(
-                "POST",
-                "https://example.com/api?x=1",
-                &all_json,
-                b"{}",
-                Some(opts)
-            )
-            .is_err());
-    }
-
-    fn strict() -> Option<WasmVerifyOptions> {
-        let mut options = WasmVerifyOptions::new();
-        options.strict = true;
-        options.disable_replay_check = true;
-        Some(options)
+    fn signer(key: &WasmKeyPair) -> WasmHttpSigner {
+        let mut signer = WasmHttpSigner::new(key);
+        signer.set_key_id(DID);
+        signer
     }
 
     fn merged(a: &str, b: &str) -> String {
@@ -329,84 +173,50 @@ mod tests {
     }
 
     #[test]
-    fn a_body_must_match_its_covered_digest() {
-        let kp = WasmKeyPair::generate_ed25519().unwrap();
-        let mut signer = WasmHttpSigner::new(&kp);
-        signer.set_key_id("did:sage:ethereum:0x1234");
-        let verifier = WasmHttpVerifier::new(&kp.get_public_key());
-        let (url, json) = (
-            "https://example.com/api",
-            r#"{"content-type":"application/json"}"#,
-        );
-        let asked = merged(
-            json,
-            &signer.sign_request("POST", url, json, b"body").unwrap(),
-        );
-        let answer = merged(
-            json,
-            &signer
-                .sign_response("POST", url, &asked, 200, json, b"body")
-                .unwrap(),
-        );
-        for (body, accepted) in [(&b"body"[..], true), (b"other", false), (b"", false)] {
-            let request = verifier.verify_request("POST", url, &asked, body, strict());
-            assert_eq!(request.is_ok(), accepted, "{request:?}");
-            let response =
-                verifier.verify_response("POST", url, &asked, 200, &answer, body, strict());
-            assert_eq!(response.is_ok(), accepted, "{response:?}");
+    fn signed_messages_are_ones_that_a_verifier_accepts() {
+        let (expect, did) = (Expect::default(), Did::parse(DID).unwrap());
+        for key in [
+            WasmKeyPair::generate_ed25519().unwrap(),
+            WasmKeyPair::generate_secp256k1().unwrap(),
+        ] {
+            let (signer, verifier) = (signer(&key), verifier_for_tests());
+            let added = signer.sign_request("POST", URL, HEADERS, b"{}").unwrap();
+            let asked = merged(HEADERS, &added);
+            let lines = headers_from_json(&asked).unwrap();
+            let request = build_request("POST", URL, &lines, b"").unwrap();
+            let public = key.inner.public_key();
+            verifier
+                .verify_request_with_known_key(&request, b"{}", &expect, &did, public)
+                .unwrap();
+
+            let added = signer
+                .sign_response("POST", URL, &asked, 200, HEADERS, b"ok")
+                .unwrap();
+            let lines = headers_from_json(&merged(HEADERS, &added)).unwrap();
+            let response = build_response(200, &lines, b"").unwrap();
+            verifier
+                .verify_response_with_known_key(&response, b"ok", &request, &expect, &did, public)
+                .unwrap();
         }
     }
 
     #[test]
-    fn signing_returns_readable_headers_or_an_error() {
-        let kp = WasmKeyPair::generate_ed25519().unwrap();
-        let mut signer = WasmHttpSigner::new(&kp);
-        signer.set_key_id("did:sage:ethereum:0xé");
-        assert!(signer
-            .sign_request("GET", "https://example.com/", "{}", b"")
-            .is_err());
-    }
-
-    #[test]
-    fn response_round_trip_binds_request() {
-        let kp = WasmKeyPair::generate_secp256k1().unwrap();
-        let mut signer = WasmHttpSigner::new(&kp);
-        signer.set_key_id("did:sage:ethereum:0x1234");
-        let req_headers = r#"{"signature-input":"sig1=(\"@method\");created=1;keyid=\"k\"","signature":"sig1=:AA==:"}"#;
-        let added = signer
-            .sign_response(
-                "GET",
-                "https://example.com/r",
-                req_headers,
-                200,
-                "{}",
-                b"ok",
-            )
-            .unwrap();
-        let all_json = added;
-        let verifier = WasmHttpVerifier::new(&kp.get_public_key());
-        verifier
-            .verify_response(
-                "GET",
-                "https://example.com/r",
-                req_headers,
-                200,
-                &all_json,
-                b"ok",
-                None,
-            )
-            .unwrap();
-        assert!(verifier
-            .verify_response(
-                "GET",
-                "https://example.com/r",
-                req_headers,
-                201,
-                &all_json,
-                b"ok",
-                None
-            )
-            .is_err());
+    fn signing_refuses_what_no_verifier_accepts() {
+        let key = WasmKeyPair::generate_ed25519().unwrap();
+        let mut signer = signer(&key);
+        assert!(signer.sign_request("GET", URL, "{}", b"").is_ok());
+        assert!(signer.sign_request("GET", "/api", "{}", b"").is_err());
+        let other = r#"{"x-sage-did":"did:sage:ethereum:0x1235"}"#;
+        assert!(signer.sign_request("GET", URL, other, b"").is_err());
+        let unsigned = signer.sign_response("GET", URL, "{}", 200, "{}", b"");
+        assert!(unsigned.is_err());
+        for key_id in ["", "key-1", "did:sage:ethereum:0xé"] {
+            signer.set_key_id(key_id);
+            assert!(
+                signer.sign_request("GET", URL, "{}", b"").is_err(),
+                "{key_id}"
+            );
+        }
     }
 
     #[test]

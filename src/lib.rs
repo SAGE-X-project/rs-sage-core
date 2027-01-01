@@ -29,7 +29,6 @@ pub mod hpke;
 pub mod registry010;
 mod rejection;
 pub mod session;
-pub mod validation;
 
 #[cfg(feature = "ffi")]
 pub mod ffi;
@@ -38,6 +37,7 @@ pub mod ffi;
 pub mod wasm;
 
 // Re-export main types
+pub use clock::{Clock, SystemClock};
 pub use crypto::{KeyPair, KeyType, PrivateKey, PublicKey, Signature};
 pub use error::{Error, Result};
 pub use formats::{KeyExporter, KeyFormat, KeyImporter};

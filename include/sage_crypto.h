@@ -123,11 +123,6 @@ typedef enum SageErrorCode {
 typedef struct SageHttpSigner SageHttpSigner;
 
 /**
- * Opaque handle for HTTP verifier
- */
-typedef struct SageHttpVerifier SageHttpVerifier;
-
-/**
  * Opaque handle for KeyPair
  */
 typedef struct SageKeyPair SageKeyPair;
@@ -146,11 +141,6 @@ typedef struct SageSession SageSession;
  * Opaque handle for Signature
  */
 typedef struct SageSignature SageSignature;
-
-/**
- * Validation limits for input data
- */
-typedef struct ValidationLimits ValidationLimits;
 
 /**
  * Result type for FFI functions
@@ -226,36 +216,6 @@ typedef struct SageHttpResponse {
    */
   size_t body_len;
 } SageHttpResponse;
-
-/**
- * Verification policy for FFI. `strict` enables the sage-spec strict
- * request or response policy; `max_age_secs < 0` disables the age check;
- * `expected_did` may be NULL.
- */
-typedef struct SageVerifyOptions {
-  /**
-   * Non-zero for the strict policy
-   */
-  int strict;
-  /**
-   * Maximum signature age in seconds; negative disables the check
-   */
-  int64_t max_age_secs;
-  /**
-   * DID the `keyid` must carry (NULL to skip)
-   */
-  const char *expected_did;
-  /**
-   * Non-zero to skip the replay check
-   */
-  int disable_replay_check;
-} SageVerifyOptions;
-
-
-
-
-
-
 
 #ifdef __cplusplus
 extern "C" {
@@ -392,8 +352,8 @@ SageResult sage_public_key_from_pem(enum SageKeyType key_type,
                                     struct SagePublicKey **out_public_key);
 
 /**
- * Create a new HTTP signer. The `keyid` parameter defaults to the key id;
- * set the agent DID with `sage_http_signer_set_key_id`.
+ * Create a new HTTP signer. Set the DID of the agent with
+ * `sage_http_signer_set_key_id` before you sign.
  *
  * # Safety
  * `keypair` and `out_signer` must be valid pointers.
@@ -445,55 +405,6 @@ SageResult sage_http_signer_sign_response(const struct SageHttpSigner *signer,
                                           const struct SageHttpResponse *response,
                                           struct SageHttpHeader *out_signed_headers,
                                           size_t *out_headers_count);
-
-/**
- * Create a new HTTP verifier for `public_key` (with an in-memory replay guard).
- *
- * # Safety
- * `public_key` and `out_verifier` must be valid pointers.
- */
-SageResult sage_http_verifier_new(const struct SagePublicKey *public_key,
-                                  struct SageHttpVerifier **out_verifier);
-
-/**
- * Free an HTTP verifier
- *
- * # Safety
- * `verifier` must have been returned by `sage_http_verifier_new` or be NULL.
- */
-void sage_http_verifier_free(struct SageHttpVerifier *verifier);
-
-/**
- * Verify a request with the default options (see
- * `sage_http_verifier_verify_request_with` for the strict policy).
- *
- * # Safety
- * `verifier` and `request` must be valid pointers.
- */
-SageResult sage_http_verifier_verify_request(const struct SageHttpVerifier *verifier,
-                                             const struct SageHttpRequest *request);
-
-/**
- * Verify a request with explicit options. The body of `request` is
- * checked against `Content-Digest` when it is covered.
- *
- * # Safety
- * `verifier` and `request` must be valid; `options` may be NULL.
- */
-SageResult sage_http_verifier_verify_request_with(const struct SageHttpVerifier *verifier,
-                                                  const struct SageHttpRequest *request,
-                                                  const struct SageVerifyOptions *options);
-
-/**
- * Verify a response against the request it answers.
- *
- * # Safety
- * `verifier`, `request` and `response` must be valid; `options` may be NULL.
- */
-SageResult sage_http_verifier_verify_response(const struct SageHttpVerifier *verifier,
-                                              const struct SageHttpRequest *request,
-                                              const struct SageHttpResponse *response,
-                                              const struct SageVerifyOptions *options);
 
 /**
  * Free headers returned by the signing functions.

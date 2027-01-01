@@ -1,40 +1,134 @@
 //! The suite `rfc9421`.
 
 use crate::input::{key_pair, list, text, time, unusable, Unusable};
-use crate::{differ, note, refused, reproduced, Outcome, Vector, Verdict};
+use crate::{differ, refused_with, reproduced, Outcome, Vector};
 use http::{Request, Response};
-use sage_crypto_core::crypto::KeyPair;
-use sage_crypto_core::rfc9421::{
-    HttpSigner, HttpVerifier, MemoryReplayGuard, SignatureComponent, SignatureParams,
-    VerifyOptions, DEFAULT_MAX_AGE,
+use sage_crypto_core::crypto::{KeyPair, KeyType};
+use sage_crypto_core::did::{
+    generate_key_pop, Did, KeyEntry, KeyRef, Record, RecordResolver, ResolvedRecord,
 };
+use sage_crypto_core::rfc9421::{
+    Expect, HttpSigner, HttpVerifier, SignatureComponent, SignatureParams, VerifierSettings,
+};
+use sage_crypto_core::{Clock, Error, Rejection};
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-/// The verification policy under test.
-#[derive(Clone, Copy)]
-pub enum Policy {
-    Strict,
-    Default,
-}
+/// The only clock of a receiver, in Unix seconds.
+struct Hands(AtomicU64);
 
-impl Policy {
-    /// The published messages are verified at the time in the vector. The
-    /// options take no time, so the age check is off.
-    fn options(self, response: bool) -> VerifyOptions {
-        match (self, response) {
-            (Policy::Strict, false) => VerifyOptions::strict_request(),
-            (Policy::Strict, true) => VerifyOptions::strict_response(),
-            (Policy::Default, _) => VerifyOptions::default(),
-        }
-        .without_age_check()
+impl Clock for Hands {
+    fn now(&self) -> sage_crypto_core::Result<Duration> {
+        Ok(Duration::from_secs(self.0.load(Ordering::SeqCst)))
     }
 }
 
-/// One receiver: the verifier of one key, with one replay store.
-pub fn receiver(key: &KeyPair) -> HttpVerifier {
-    let guard = Arc::new(MemoryReplayGuard::new(DEFAULT_MAX_AGE));
-    HttpVerifier::with_replay_guard(key.public_key().clone(), Some(guard))
+/// A registry that lists one key, with its proof, for the DID that is asked
+/// for.
+struct Registry {
+    key: KeyPair,
+    clock: Arc<Hands>,
+}
+
+impl RecordResolver for Registry {
+    fn resolve(&self, did: &Did) -> sage_crypto_core::Result<ResolvedRecord> {
+        let did = did.to_string();
+        let key = KeyEntry {
+            key_type: match self.key.key_type() {
+                KeyType::Secp256k1 => KeyEntry::SECP256K1,
+                KeyType::Ed25519 => KeyEntry::ED25519,
+                _ => return Err(Error::Other("not a key of a record".into())),
+            },
+            key_data: self.key.public_key_bytes(),
+            signature: generate_key_pop(&did, &self.key)?,
+            ..KeyEntry::default()
+        };
+        Ok(ResolvedRecord {
+            record: Record {
+                did,
+                is_active: true,
+                keys: vec![key],
+                ..Record::default()
+            },
+            read_at: self.clock.0.load(Ordering::SeqCst) as i64,
+        })
+    }
+}
+
+/// One receiver: a verifier with one replay store, at a fixed time.
+pub struct Receiver {
+    verifier: HttpVerifier,
+    key: KeyPair,
+}
+
+impl Receiver {
+    /// A receiver that started an hour before `now`.
+    pub fn new(key: &KeyPair, now: i64) -> Result<Self, Unusable> {
+        let now = u64::try_from(now).map_err(|e| unusable(e.to_string()))?;
+        let clock = Arc::new(Hands(AtomicU64::new(now - 3600)));
+        let registry = Registry {
+            key: key.clone(),
+            clock: clock.clone(),
+        };
+        let settings = VerifierSettings {
+            clock: clock.clone(),
+            ..VerifierSettings::default()
+        };
+        let verifier = HttpVerifier::new(Arc::new(registry), settings)
+            .map_err(|e| unusable(format!("verifier: {e}")))?;
+        clock.0.store(now, Ordering::SeqCst);
+        Ok(Receiver {
+            verifier,
+            key: key.clone(),
+        })
+    }
+
+    /// No record has a P-256 key (`01-crypto.md` §1), so it is given to the
+    /// verifier as the key of the expected signer.
+    pub fn request(
+        &self,
+        request: &Request<()>,
+        body: &[u8],
+        expect: &Expect,
+    ) -> Result<(), Rejection> {
+        let verified = match &expect.did {
+            Some(signer) if self.key.key_type() == KeyType::P256 => {
+                let key = self.key.public_key();
+                self.verifier
+                    .verify_request_with_known_key(request, body, expect, signer, key)
+            }
+            _ => self.verifier.verify_request(request, body, expect),
+        };
+        verified.map(|_| ())
+    }
+
+    fn response(
+        &self,
+        response: &Response<()>,
+        body: &[u8],
+        request: &Request<()>,
+        expect: &Expect,
+    ) -> Result<(), Rejection> {
+        self.verifier
+            .verify_response(response, body, request, expect)
+            .map(|_| ())
+    }
+
+    /// A message as received: `fields` and `body`.
+    fn receive(&self, message: &Value) -> Result<Result<(), Rejection>, Unusable> {
+        let body = text(message, "body")?.as_bytes();
+        let lines = fields(message)?;
+        let expect = Expect::default();
+        Ok(match message.get("request") {
+            None => self.request(&request(message, &lines)?, body, &expect),
+            Some(asked) => {
+                let asked = request(asked, &fields(asked)?)?;
+                self.response(&response(message, &lines)?, body, &asked, &expect)
+            }
+        })
+    }
 }
 
 fn fields(message: &Value) -> Result<Vec<(String, String)>, Unusable> {
@@ -69,52 +163,30 @@ fn response(message: &Value, lines: &[(String, String)]) -> Result<Response<()>,
         .map_err(|e| unusable(format!("response: {e}")))
 }
 
-/// Gives a message as received (`fields`, `body`) to the verifier.
-fn receive(to: &HttpVerifier, policy: Policy, message: &Value) -> Result<Verdict, Unusable> {
-    let body = text(message, "body")?.as_bytes();
-    let lines = fields(message)?;
-    let result = match message.get("request") {
-        None => {
-            let options = policy.options(false);
-            to.verify_request_with(&request(message, &lines)?, Some(body), &options)
-        }
-        Some(asked) => {
-            let asked = request(asked, &fields(asked)?)?;
-            let options = policy.options(true);
-            to.verify_response(&response(message, &lines)?, &asked, Some(body), &options)
-        }
-    };
-    Ok(result.map_err(|e| e.to_string()))
-}
-
-pub fn rfc9421(policy: Policy, v: &Vector) -> Result<Outcome, Unusable> {
+pub fn rfc9421(v: &Vector) -> Result<Outcome, Unusable> {
     if v.input.get("fields").is_none() {
-        return rfc9421_signed(policy, v);
+        return rfc9421_signed(v);
     }
-    let to = receiver(&key_pair(text(&v.input, "key_label")?)?);
-    // A vector whose point is the time of the receiver.
-    if let Some(code) = v.output.get("code").and_then(Value::as_str) {
-        if ["stale", "future", "expired"].contains(&code) {
-            return Err(unusable("verify_at: no public function takes a time"));
-        }
-    }
+    let key = key_pair(text(&v.input, "key_label")?)?;
+    let to = Receiver::new(&key, time(&v.input, "verify_at")?)?;
     let empty = Vec::new();
     for earlier in list(&v.input, "prior").unwrap_or(&empty) {
-        if let Err(e) = receive(&to, policy, earlier)? {
-            return Ok(Outcome::Fail(format!("earlier message refused: {e}")));
+        if let Err(e) = to.receive(earlier)? {
+            return Ok(Outcome::Fail(format!("earlier message: {}", e.detail())));
         }
     }
     for earlier in list(&v.input, "rejected_first").unwrap_or(&empty) {
-        if receive(&to, policy, earlier)?.is_ok() {
+        if to.receive(earlier)?.is_ok() {
             return Ok(Outcome::Fail("earlier message accepted".into()));
         }
     }
-    let verdict = receive(&to, policy, &v.input)?;
-    Ok(if v.is_reject() {
-        refused(verdict)
-    } else {
-        reproduced(verdict.err().into_iter().collect())
-    })
+    let verdict = to.receive(&v.input)?;
+    if v.is_reject() {
+        return refused_with(text(&v.output, "code")?, verdict);
+    }
+    Ok(reproduced(
+        verdict.err().iter().map(|e| e.detail().into()).collect(),
+    ))
 }
 
 fn components(v: &Value) -> Result<Vec<SignatureComponent>, Unusable> {
@@ -181,29 +253,30 @@ fn published(v: &Vector) -> Result<Vec<(String, String)>, Unusable> {
     Ok(lines)
 }
 
-/// The vectors that give the parts of a message and its signature.
-fn rfc9421_signed(policy: Policy, v: &Vector) -> Result<Outcome, Unusable> {
+/// The vectors that give the parts of a message and its signature. They are
+/// verified at the time of `created`, for the signer and the `keyid` in the
+/// vector.
+fn rfc9421_signed(v: &Vector) -> Result<Outcome, Unusable> {
     let mut out = Vec::new();
     let key = key_pair(text(&v.input, "key_label")?)?;
-    let signer_did = text(&v.input, "keyid")?
-        .split('#')
-        .next()
-        .unwrap_or_default();
+    let key_id = KeyRef::parse(text(&v.input, "keyid")?).map_err(|e| unusable(e.to_string()))?;
+    let expect = Expect {
+        did: Some(key_id.did().clone()),
+        key_id: Some(key_id),
+        ..Expect::default()
+    };
+    let to = Receiver::new(&key, time(&v.input, "created")?)?;
     let body = text(&v.input, "body")?.as_bytes();
-    let signed = if let Some(asked_input) = v.input.get("request") {
+    let (signed, verdict) = if let Some(asked_input) = v.input.get("request") {
         let asked = sign_request(asked_input)?;
         for (name, member) in [
             ("signature-input", "request_signature_input"),
             ("signature", "request_signature"),
         ] {
-            differ(
-                &mut out,
-                member,
-                header(asked.headers(), name),
-                text(&v.output, member)?,
-            );
+            let got = header(asked.headers(), name);
+            differ(&mut out, member, got, text(&v.output, member)?);
         }
-        let made = HttpSigner::new(key.clone())
+        let made = HttpSigner::new(key)
             .with_key_id(text(&v.input, "keyid")?)
             .sign_response_with(
                 response(&v.input, &header_lines(&v.input)?)?,
@@ -213,27 +286,22 @@ fn rfc9421_signed(policy: Policy, v: &Vector) -> Result<Outcome, Unusable> {
                 &params(&v.input)?,
             )
             .map_err(|e| unusable(format!("sign: {e}")))?;
-        let options = policy.options(true).expected_did(signer_did);
         let theirs = response(&v.input, &published(v)?)?;
-        let verdict = receiver(&key).verify_response(&theirs, &asked, Some(body), &options);
-        note(&mut out, "verify", verdict);
-        made.headers().clone()
+        let verdict = to.response(&theirs, body, &asked, &expect);
+        (made.headers().clone(), verdict)
     } else {
         let made = sign_request(&v.input)?;
         let base = HttpSigner::signature_base(&made, &components(&v.input)?, &params(&v.input)?)
             .map_err(|e| unusable(format!("base: {e}")))?;
-        differ(
-            &mut out,
-            "signature_base",
-            &base,
-            text(&v.output, "signature_base")?,
-        );
-        let options = policy.options(false).expected_did(signer_did);
+        let want = text(&v.output, "signature_base")?;
+        differ(&mut out, "signature_base", &base, want);
         let theirs = request(&v.input, &published(v)?)?;
-        let verdict = receiver(&key).verify_request_with(&theirs, Some(body), &options);
-        note(&mut out, "verify", verdict);
-        made.headers().clone()
+        let verdict = to.request(&theirs, body, &expect);
+        (made.headers().clone(), verdict)
     };
+    if let Err(e) = verdict {
+        out.push(format!("verify: {}", e.detail()));
+    }
     let mut compared = vec![
         ("content-digest", "content_digest"),
         ("signature-input", "signature_input"),
@@ -242,12 +310,8 @@ fn rfc9421_signed(policy: Policy, v: &Vector) -> Result<Outcome, Unusable> {
         compared.push(("signature", "signature"));
     }
     for (name, member) in compared {
-        differ(
-            &mut out,
-            member,
-            header(&signed, name),
-            text(&v.output, member)?,
-        );
+        let got = header(&signed, name);
+        differ(&mut out, member, got, text(&v.output, member)?);
     }
     Ok(reproduced(out))
 }

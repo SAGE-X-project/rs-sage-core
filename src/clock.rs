@@ -1,11 +1,38 @@
-//! The clocks of the HTTP signature code. `std::time` has no clock on
+//! The clocks of the verification code. `std::time` has no clock on
 //! `wasm32-unknown-unknown`; there both functions read `Date.now()`.
 
 use crate::error::{Error, Result};
+use crate::rejection::{Reason, Rejection};
 use std::time::Duration;
 
 fn unusable() -> Error {
     Error::Other("system time error".into())
+}
+
+/// Where a verifier reads the time. Give it a clock of your own in tests and
+/// when messages are verified at another time than the present.
+pub trait Clock: Send + Sync {
+    /// The time since the Unix epoch. With an error the message is refused.
+    fn now(&self) -> Result<Duration>;
+}
+
+/// The clock of the system.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Result<Duration> {
+        since_epoch()
+    }
+}
+
+/// The time of `clock`. A clock that stands at the epoch was not set.
+pub(crate) fn read(clock: &dyn Clock) -> std::result::Result<Duration, Rejection> {
+    clock
+        .now()
+        .ok()
+        .filter(|now| *now > Duration::ZERO)
+        .ok_or_else(|| Rejection::new(Reason::Clock, "the clock failed"))
 }
 
 /// The time in whole Unix seconds.

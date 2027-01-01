@@ -141,7 +141,8 @@ impl ReceivedSignature {
         &self.value
     }
 
-    pub(super) fn signature(&self) -> &[u8] {
+    /// The bytes of the signature.
+    pub fn signature(&self) -> &[u8] {
         &self.signature
     }
 }

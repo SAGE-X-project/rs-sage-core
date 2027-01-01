@@ -29,13 +29,31 @@ pub enum Reason {
     Algorithm,
     /// `X-SAGE-DID` does not name the signer.
     HeaderMismatch,
+    /// The signer, `keyid` or authority is not the one that is expected.
+    PeerMismatch,
     /// The request that a response answers is not signed. This is a fault of
     /// the caller, not of the responder.
     UnsignedRequest,
     /// The signed text cannot be rebuilt from the message.
     Canonicalize,
+    /// The clock of the verifier failed.
+    Clock,
+    /// `created` is too long ago.
+    Stale,
+    /// `created` is too far in the future.
+    Future,
+    /// `expires` has passed, or is not after `created`.
+    Expired,
+    /// The signature does not verify.
+    Signature,
     /// `Content-Digest` is missing or does not match the body.
     Digest,
+    /// The nonce was used, or the signature is older than the replay store.
+    Replay,
+    /// The replay store is full.
+    ReplayFull,
+    /// The replay store failed.
+    ReplayUnavailable,
     /// The DID did not resolve to a usable record.
     Resolution,
     /// The record was read too long ago, or its date is in the future.
@@ -60,9 +78,18 @@ impl Reason {
             Reason::Coverage => "coverage",
             Reason::Algorithm => "algorithm",
             Reason::HeaderMismatch => "header_mismatch",
+            Reason::PeerMismatch => "peer_mismatch",
             Reason::UnsignedRequest => "unsigned_request",
             Reason::Canonicalize => "canonicalize",
+            Reason::Clock => "clock",
+            Reason::Stale => "stale",
+            Reason::Future => "future",
+            Reason::Expired => "expired",
+            Reason::Signature => "signature",
             Reason::Digest => "digest",
+            Reason::Replay => "replay",
+            Reason::ReplayFull => "replay_full",
+            Reason::ReplayUnavailable => "replay_unavailable",
             Reason::Resolution => "resolution",
             Reason::ResolutionStale => "resolution_stale",
             Reason::Inactive => "inactive",

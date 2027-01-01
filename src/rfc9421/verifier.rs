@@ -1,377 +1,439 @@
-//! HTTP message signature verification for RFC 9421 (sage-spec
-//! `03-rfc9421.md` §5).
+//! Verification of HTTP message signatures, in the order of sage-spec
+//! `03-rfc9421.md` §5.
 
-use crate::clock;
-use crate::crypto::{PublicKey, Signature, Verifier as CryptoVerifier};
-use crate::did::Did;
+use super::base::{request_base, response_base, RequestParts, ResponseParts};
+use super::digest::{check_body, check_size};
+use super::replay::{MemoryReplayGuard, ReplayGuard, Reservation};
+use super::target::is_normal_authority;
+use super::{algorithm_for, ReceivedSignature, SignatureParams};
+use crate::clock::{self, Clock, SystemClock};
+use crate::crypto::{PublicKey, Signature, Verifier as _};
+use crate::did::record::evaluate_within;
+use crate::did::{Did, KeyRef, RecordResolver};
 use crate::error::{Error, Result};
-use crate::rfc9421::base::{request_base, response_base, RequestParts, ResponseParts};
-use crate::rfc9421::digest::check_body;
-use crate::rfc9421::replay::{MemoryReplayGuard, ReplayGuard};
-use crate::rfc9421::{algorithm_for, ReceivedSignature, SignatureParams};
+use crate::rejection::{Reason, Rejection};
 use http::{HeaderMap, Request, Response};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Default freshness window and clock skew (5 minutes).
-pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(300);
+/// The largest value of every duration in [`VerifierSettings`].
+const MAX_SETTING: Duration = Duration::from_secs(300);
 
-/// Verification policy, mirroring the Go core's `HTTPVerificationOptions`.
-#[derive(Debug, Clone)]
-pub struct VerifyOptions {
-    /// Signature label to verify; `None` selects the lexicographically first.
-    pub label: Option<String>,
-    /// Maximum age of `created`; `None` disables the age check (archived
-    /// messages and test vectors).
-    pub max_age: Option<Duration>,
-    /// How far in the future `created` may be.
+/// What a verifier accepts. No check can be switched off.
+#[derive(Clone)]
+pub struct VerifierSettings {
+    /// Largest age of a signature: more than 0 and at most 300 seconds
+    /// (default 300).
+    pub max_age: Duration,
+    /// How far `created` may be in the future: at most 300 seconds (default
+    /// 60).
     pub max_clock_skew: Duration,
-    /// Skip the replay check even when a guard is configured.
-    pub disable_replay_check: bool,
-    /// The DID the `keyid` must carry (`did` or `did#fragment`), compared in
-    /// canonical form.
-    pub expected_did: Option<String>,
-    /// The exact `keyid` expected.
-    pub expected_key_id: Option<String>,
-    /// `@authority` must be covered and equal one of these.
-    pub expected_authorities: Vec<String>,
+    /// How long a registry record may be used after it was read: more than 0
+    /// and at most 300 seconds (default 60).
+    pub max_resolution_age: Duration,
+    /// The authorities that requests may be sent to, such as
+    /// `agent-b.example` or `agent-b.example:8443`: lower-case, without the
+    /// default port. Empty accepts any.
+    pub authorities: Vec<String>,
+    /// Where the time comes from (default [`SystemClock`]).
+    pub clock: Arc<dyn Clock>,
 }
 
-impl Default for VerifyOptions {
+impl Default for VerifierSettings {
     fn default() -> Self {
-        Self {
-            label: None,
-            max_age: Some(DEFAULT_MAX_AGE),
-            max_clock_skew: DEFAULT_MAX_AGE,
-            disable_replay_check: false,
-            expected_did: None,
-            expected_key_id: None,
-            expected_authorities: Vec::new(),
+        VerifierSettings {
+            max_age: MAX_SETTING,
+            max_clock_skew: Duration::from_secs(60),
+            max_resolution_age: Duration::from_secs(60),
+            authorities: Vec::new(),
+            clock: Arc::new(SystemClock),
         }
     }
 }
 
-impl VerifyOptions {
-    /// The same as the default: the components and parameters of sage-spec
-    /// `03-rfc9421.md` §3 are always required.
-    pub fn strict_request() -> Self {
-        Self::default()
-    }
-
-    /// The same as the default: the components and parameters of sage-spec
-    /// `03-rfc9421.md` §4 are always required.
-    pub fn strict_response() -> Self {
-        Self::default()
-    }
-
-    /// Bind the signer's DID.
-    pub fn expected_did(mut self, did: impl Into<String>) -> Self {
-        self.expected_did = Some(did.into());
-        self
-    }
-
-    /// Disable the age check.
-    pub fn without_age_check(mut self) -> Self {
-        self.max_age = None;
-        self.max_clock_skew = Duration::from_secs(100 * 365 * 24 * 3600);
-        self
-    }
-}
-
-/// Verifies HTTP requests and responses against one public key.
-pub struct HttpVerifier {
-    public_key: PublicKey,
-    replay: Option<Arc<dyn ReplayGuard>>,
-}
-
-impl HttpVerifier {
-    /// A verifier with an in-memory replay guard sized to the default age.
-    pub fn new(public_key: PublicKey) -> Self {
-        Self {
-            public_key,
-            replay: Some(Arc::new(MemoryReplayGuard::new(DEFAULT_MAX_AGE))),
+impl VerifierSettings {
+    fn check(&self) -> Result<()> {
+        let refuse = |detail: &str| Err(Error::InvalidInput(detail.into()));
+        let is_age = |age: Duration| age > Duration::ZERO && age <= MAX_SETTING;
+        if !is_age(self.max_age) || !is_age(self.max_resolution_age) {
+            return refuse("max_age and max_resolution_age must be in (0, 300] seconds");
         }
-    }
-
-    /// A verifier with a shared replay guard, or none (`None` disables
-    /// replay detection).
-    pub fn with_replay_guard(public_key: PublicKey, guard: Option<Arc<dyn ReplayGuard>>) -> Self {
-        Self {
-            public_key,
-            replay: guard,
+        if self.max_clock_skew > MAX_SETTING {
+            return refuse("max_clock_skew must be at most 300 seconds");
         }
-    }
-
-    /// The key this verifier checks against.
-    pub fn public_key(&self) -> &PublicKey {
-        &self.public_key
-    }
-
-    /// Verify a request with the default options and no body. A request that
-    /// covers the `Content-Digest` of a body that is not empty is refused;
-    /// give its body to [`HttpVerifier::verify_request_with`].
-    pub fn verify_request<B>(&self, request: &Request<B>) -> Result<()> {
-        self.verify_request_with(request, None, &VerifyOptions::default())
-    }
-
-    /// Verify a request. A covered `Content-Digest` must match `body`;
-    /// `None` counts as an empty body.
-    pub fn verify_request_with<B>(
-        &self,
-        request: &Request<B>,
-        body: Option<&[u8]>,
-        opts: &VerifyOptions,
-    ) -> Result<()> {
-        let parts = RequestParts::new(request, body.unwrap_or_default());
-        let signature = ReceivedSignature::parse(parts.headers, opts.label.as_deref())?;
-        let base = request_base(&signature, &parts)?;
-        if !opts.expected_authorities.is_empty() {
-            let authority = request.uri().authority().map(|a| a.as_str());
-            if !authority.is_some_and(|a| opts.expected_authorities.iter().any(|e| e == a)) {
-                return Err(Error::Verification("authority is not expected".into()));
-            }
-        }
-        self.verify(&signature, &base, parts.headers, parts.body, opts)
-    }
-
-    /// Verify a response bound to its request. A covered `Content-Digest` must
-    /// match `body`; `None` counts as an empty body.
-    pub fn verify_response<B, R>(
-        &self,
-        response: &Response<B>,
-        request: &Request<R>,
-        body: Option<&[u8]>,
-        opts: &VerifyOptions,
-    ) -> Result<()> {
-        let parts = ResponseParts::new(response, body.unwrap_or_default());
-        let signature = ReceivedSignature::parse(parts.headers, opts.label.as_deref())?;
-        let base = response_base(&signature, &parts, &RequestParts::new(request, &[]))?;
-        self.verify(&signature, &base, parts.headers, parts.body, opts)
-    }
-
-    fn verify(
-        &self,
-        signature: &ReceivedSignature,
-        base: &str,
-        headers: &HeaderMap,
-        body: &[u8],
-        opts: &VerifyOptions,
-    ) -> Result<()> {
-        let signer = signature.signer(headers)?;
-        if let Some(did) = &opts.expected_did {
-            if Did::parse(did)? != *signer.did() {
-                return Err(Error::Verification(
-                    "keyid does not carry the expected DID".into(),
-                ));
-            }
-        }
-        check_params(signature.params(), opts, &self.public_key)?;
-        let bytes = Signature::from_bytes(self.public_key.key_type(), signature.signature())?;
-        self.public_key.verify(base.as_bytes(), &bytes)?;
-        check_body(headers, body)?;
-        self.check_replay(signature.params(), opts)
-    }
-
-    fn check_replay(&self, params: &SignatureParams, opts: &VerifyOptions) -> Result<()> {
-        if opts.disable_replay_check {
-            return Ok(());
-        }
-        if let (Some(guard), Some(nonce)) = (&self.replay, &params.nonce) {
-            let scope = params.key_id.clone().unwrap_or_default();
-            if !guard.check_and_mark(&scope, nonce) {
-                return Err(Error::Verification("nonce already used".into()));
-            }
+        if !self.authorities.iter().all(|a| is_normal_authority(a)) {
+            return refuse("an authority is not in its normal form");
         }
         Ok(())
     }
 }
 
-/// The times of a signature against `now` (Unix seconds). `created` is
-/// required; every value of it has a distance from `now` that fits `u64`.
-fn check_times(params: &SignatureParams, opts: &VerifyOptions, now: i64) -> Result<()> {
-    let created = params
-        .created
-        .ok_or_else(|| Error::Verification("created is missing".into()))?;
-    let distance = now.abs_diff(created);
-    if created > now {
-        if distance > opts.max_clock_skew.as_secs() {
-            return Err(Error::Verification(
-                "signature created in the future".into(),
+/// What the caller expects of one message. An absent value is not checked.
+#[derive(Debug, Clone, Default)]
+pub struct Expect {
+    /// The signer.
+    pub did: Option<Did>,
+    /// The `keyid`: the same DID and the same fragment.
+    pub key_id: Option<KeyRef>,
+    /// The label of the signature to verify. Other labels are then ignored;
+    /// without it a message with more than one label is refused.
+    pub label: Option<String>,
+}
+
+impl Expect {
+    /// Expect a message of `did`.
+    pub fn from_signer(did: Did) -> Self {
+        Expect {
+            did: Some(did),
+            ..Expect::default()
+        }
+    }
+
+    fn check(&self, key_id: &KeyRef) -> std::result::Result<(), Rejection> {
+        let refuse = |detail| Err(Rejection::new(Reason::PeerMismatch, detail));
+        if self.did.as_ref().is_some_and(|did| did != key_id.did()) {
+            return refuse("keyid is not of the expected signer");
+        }
+        if self.key_id.as_ref().is_some_and(|expected| {
+            expected.did() != key_id.did() || expected.fragment() != key_id.fragment()
+        }) {
+            return refuse("keyid is not the expected one");
+        }
+        Ok(())
+    }
+}
+
+/// A message that passed every check. Only an [`HttpVerifier`] makes one.
+#[derive(Debug, Clone)]
+pub struct Verified {
+    key_id: KeyRef,
+    key: PublicKey,
+    signature: ReceivedSignature,
+}
+
+impl Verified {
+    /// The signer.
+    pub fn signer(&self) -> &Did {
+        self.key_id.did()
+    }
+
+    /// The `keyid`. Its fragment says nothing about the key that was used.
+    pub fn key_id(&self) -> &KeyRef {
+        &self.key_id
+    }
+
+    /// The key that verified the signature.
+    pub fn key(&self) -> &PublicKey {
+        &self.key
+    }
+
+    /// The signature: its label, covered components and parameters. Header
+    /// fields that are not covered are not verified.
+    pub fn signature(&self) -> &ReceivedSignature {
+        &self.signature
+    }
+}
+
+/// Verifies signed requests and responses.
+///
+/// Answer every [`Rejection`] in the same way: status 401, the body
+/// `authentication failed` and one constant `WWW-Authenticate` value.
+///
+/// ```
+/// use sage_crypto_core::did::{Did, RecordResolver, ResolvedRecord};
+/// use sage_crypto_core::rfc9421::{external_uri, Expect, HttpVerifier, VerifierSettings};
+/// use sage_crypto_core::{Error, Result};
+/// use std::sync::Arc;
+///
+/// struct Registry;
+///
+/// impl RecordResolver for Registry {
+///     fn resolve(&self, did: &Did) -> Result<ResolvedRecord> {
+///         // Read the registry of the chain here.
+///         Err(Error::Other(format!("{did} is not registered")))
+///     }
+/// }
+///
+/// # fn main() -> Result<()> {
+/// let settings = VerifierSettings {
+///     authorities: vec!["agent-b.example".into()],
+///     ..VerifierSettings::default()
+/// };
+/// // Make one when the process starts and keep it.
+/// let verifier = HttpVerifier::new(Arc::new(Registry), settings)?;
+///
+/// // A server receives the path; the origin comes from its configuration.
+/// let (body, mut request) = (b"{}", http::Request::new(()));
+/// *request.uri_mut() = external_uri("https://agent-b.example", request.uri())?;
+/// let refused = verifier
+///     .verify_request(&request, body, &Expect::default())
+///     .unwrap_err();
+/// assert_eq!(refused.to_string(), "authentication failed");
+/// assert_eq!(refused.reason().as_str(), "malformed"); // for the local log
+/// # Ok(())
+/// # }
+/// ```
+pub struct HttpVerifier {
+    resolver: Arc<dyn RecordResolver>,
+    guard: Arc<dyn ReplayGuard>,
+    settings: VerifierSettings,
+}
+
+impl HttpVerifier {
+    /// A verifier with a [`MemoryReplayGuard`] of its own. It refuses requests
+    /// that were created before it was made, plus `max_clock_skew`.
+    pub fn new(resolver: Arc<dyn RecordResolver>, settings: VerifierSettings) -> Result<Self> {
+        let guard = MemoryReplayGuard::new(settings.clock.clone())?;
+        Self::with_replay_guard(resolver, Arc::new(guard), settings)
+    }
+
+    /// A verifier with a replay guard that the caller keeps or shares.
+    pub fn with_replay_guard(
+        resolver: Arc<dyn RecordResolver>,
+        guard: Arc<dyn ReplayGuard>,
+        settings: VerifierSettings,
+    ) -> Result<Self> {
+        settings.check()?;
+        Ok(HttpVerifier {
+            resolver,
+            guard,
+            settings,
+        })
+    }
+
+    /// Verify a request and reserve its nonce, so that it is accepted once.
+    ///
+    /// The URI of `request` must be the one that the signer used (see
+    /// [`external_uri`](super::external_uri)), and `body` the whole body as
+    /// transferred; the body that `request` holds is not read.
+    pub fn verify_request<B>(
+        &self,
+        request: &Request<B>,
+        body: &[u8],
+        expect: &Expect,
+    ) -> std::result::Result<Verified, Rejection> {
+        self.request(request, body, expect, |did| self.resolve(did))
+    }
+
+    /// [`HttpVerifier::verify_request`] with the key of `signer` that the
+    /// caller knows, for example a P-256 key, which no registry record has.
+    ///
+    /// The registry is not read: nothing says that the agent is active or that
+    /// it still has the key. Every other check is made.
+    pub fn verify_request_with_known_key<B>(
+        &self,
+        request: &Request<B>,
+        body: &[u8],
+        expect: &Expect,
+        signer: &Did,
+        key: &PublicKey,
+    ) -> std::result::Result<Verified, Rejection> {
+        self.request(request, body, expect, |did| known_key(did, signer, key))
+    }
+
+    /// Verify the response to the signed request `request`.
+    ///
+    /// `request` is the request as it was sent, with its signature, and `body`
+    /// the whole body of the response as transferred. Do not use a response
+    /// that is refused or not signed. No nonce is reserved: the response
+    /// covers the signature of the request.
+    pub fn verify_response<B, R>(
+        &self,
+        response: &Response<B>,
+        body: &[u8],
+        request: &Request<R>,
+        expect: &Expect,
+    ) -> std::result::Result<Verified, Rejection> {
+        self.response(response, body, request, expect, |did| self.resolve(did))
+    }
+
+    /// [`HttpVerifier::verify_response`] with the key of `signer` that the
+    /// caller knows. As with
+    /// [`HttpVerifier::verify_request_with_known_key`], the registry is not
+    /// read.
+    pub fn verify_response_with_known_key<B, R>(
+        &self,
+        response: &Response<B>,
+        body: &[u8],
+        request: &Request<R>,
+        expect: &Expect,
+        signer: &Did,
+        key: &PublicKey,
+    ) -> std::result::Result<Verified, Rejection> {
+        let known = |did: &Did| known_key(did, signer, key);
+        self.response(response, body, request, expect, known)
+    }
+
+    fn request<B>(
+        &self,
+        request: &Request<B>,
+        body: &[u8],
+        expect: &Expect,
+        key: impl FnOnce(&Did) -> std::result::Result<PublicKey, Rejection>,
+    ) -> std::result::Result<Verified, Rejection> {
+        check_size(body)?;
+        let parts = RequestParts::new(request, body);
+        let signature = ReceivedSignature::parse(parts.headers, expect.label.as_deref())?;
+        let base = request_base(&signature, &parts)?;
+        let key_id = signature.signer(parts.headers)?;
+        expect.check(&key_id)?;
+        self.check_authority(request.uri())?;
+        let key = key(key_id.did())?;
+        let verified = Verified {
+            key_id,
+            key,
+            signature,
+        };
+        self.check(&verified, &base, parts.headers, body)?;
+        self.reserve(&verified)?;
+        Ok(verified)
+    }
+
+    fn response<B, R>(
+        &self,
+        response: &Response<B>,
+        body: &[u8],
+        request: &Request<R>,
+        expect: &Expect,
+        key: impl FnOnce(&Did) -> std::result::Result<PublicKey, Rejection>,
+    ) -> std::result::Result<Verified, Rejection> {
+        check_size(body)?;
+        let parts = ResponseParts::new(response, body);
+        let signature = ReceivedSignature::parse(parts.headers, expect.label.as_deref())?;
+        let base = response_base(&signature, &parts, &RequestParts::new(request, &[]))?;
+        let key_id = signature.signer(parts.headers)?;
+        expect.check(&key_id)?;
+        let key = key(key_id.did())?;
+        let verified = Verified {
+            key_id,
+            key,
+            signature,
+        };
+        self.check(&verified, &base, parts.headers, body)?;
+        Ok(verified)
+    }
+
+    /// The end of step 3, for requests.
+    fn check_authority(&self, uri: &http::Uri) -> std::result::Result<(), Rejection> {
+        let allowed = &self.settings.authorities;
+        let authority = uri.authority().map(|authority| authority.as_str());
+        if allowed.is_empty() || allowed.iter().any(|a| Some(a.as_str()) == authority) {
+            Ok(())
+        } else {
+            Err(Rejection::new(
+                Reason::PeerMismatch,
+                "the authority is not an expected one",
+            ))
+        }
+    }
+
+    /// Step 4: the key that the registry record of `did` gives.
+    fn resolve(&self, did: &Did) -> std::result::Result<PublicKey, Rejection> {
+        let resolved = self
+            .resolver
+            .resolve(did)
+            .map_err(|_| Rejection::new(Reason::Resolution, "the resolver gave no record"))?;
+        let now = clock::read(&*self.settings.clock)?;
+        let agent = evaluate_within(
+            did,
+            &resolved.record,
+            resolved.read_at,
+            i64::try_from(now.as_secs()).unwrap_or(i64::MAX),
+            self.settings.max_resolution_age.as_secs(),
+        )?;
+        Ok(agent.signing_key().clone())
+    }
+
+    /// Steps 5 to 7.
+    fn check(
+        &self,
+        message: &Verified,
+        base: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+    ) -> std::result::Result<(), Rejection> {
+        self.check_time(message.signature.params())?;
+        check_signature(&message.key, &message.signature, base)?;
+        check_body(headers, body)
+    }
+
+    /// Step 5.
+    fn check_time(&self, params: &SignatureParams) -> std::result::Result<(), Rejection> {
+        let refuse = |reason, detail| Err(Rejection::new(reason, detail));
+        let now = clock::read(&*self.settings.clock)?;
+        let Some(created) = params.created.map(since_epoch) else {
+            return refuse(Reason::Parameters, "the signature has no created");
+        };
+        if now.saturating_sub(created) > self.settings.max_age {
+            return refuse(Reason::Stale, "created is too long ago");
+        }
+        if created.saturating_sub(now) > self.settings.max_clock_skew {
+            return refuse(Reason::Future, "created is too far in the future");
+        }
+        match params.expires.map(since_epoch) {
+            Some(expires) if expires <= created => {
+                refuse(Reason::Expired, "expires is not after created")
+            }
+            Some(expires) if now >= expires => refuse(Reason::Expired, "expires has passed"),
+            _ => Ok(()),
+        }
+    }
+
+    /// Step 8. The time is checked again: the steps before take time, and a
+    /// nonce is kept only as long as its signature can be accepted.
+    fn reserve(&self, message: &Verified) -> std::result::Result<(), Rejection> {
+        let params = message.signature.params();
+        self.check_time(params)?;
+        let (Some(nonce), Some(created)) = (params.nonce.as_deref(), params.created) else {
+            return Err(Rejection::new(
+                Reason::Parameters,
+                "the signature has no nonce or no created",
             ));
-        }
-    } else if opts.max_age.is_some_and(|max| distance > max.as_secs()) {
-        return Err(Error::Verification("signature expired".into()));
+        };
+        Ok(self.guard.reserve(&Reservation {
+            signer: message.signer(),
+            nonce,
+            created,
+            max_clock_skew: self.settings.max_clock_skew,
+        })?)
     }
-    if params.expires.is_some_and(|expires| now > expires) {
-        return Err(Error::Verification("signature expired".into()));
-    }
-    Ok(())
 }
 
-fn check_params(
-    params: &SignatureParams,
-    opts: &VerifyOptions,
-    public_key: &PublicKey,
-) -> Result<()> {
-    check_times(params, opts, clock::unix_seconds()?)?;
-    if let Some(alg) = &params.alg {
-        if alg != algorithm_for(public_key.key_type()).identifier() {
-            return Err(Error::Verification(format!(
-                "alg {alg} does not match the key type"
-            )));
-        }
-    }
-    if let Some(expected) = &opts.expected_key_id {
-        if params.key_id.as_deref() != Some(expected.as_str()) {
-            return Err(Error::Verification("keyid mismatch".into()));
-        }
-    }
-    Ok(())
+/// Unix seconds as they were read, which are not negative.
+fn since_epoch(seconds: i64) -> Duration {
+    Duration::from_secs(seconds.try_into().unwrap_or(0))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::crypto::{KeyPair, KeyType};
-    use crate::rfc9421::HttpSigner;
-
-    #[test]
-    fn the_expected_did_is_compared_in_canonical_form() {
-        let key = KeyPair::generate(KeyType::Ed25519).unwrap();
-        let verifier = HttpVerifier::new(key.public_key().clone());
-        let verifies = |key_id: &str, did: &str| {
-            let signed = HttpSigner::new(key.clone())
-                .with_key_id(key_id)
-                .sign_request(request(), Some(b"{}"))
-                .unwrap();
-            let options = VerifyOptions::strict_request().expected_did(did);
-            verifier
-                .verify_request_with(&signed, Some(b"{}"), &options)
-                .is_ok()
-        };
-        for key_id in ["did:sage:ethereum:0xabc#key-1", "did:sage:ETH:0xabc"] {
-            assert!(verifies(key_id, "did:sage:ethereum:0xabc"));
-            assert!(verifies(key_id, "did:sage:eth:0xabc"));
-            assert!(!verifies(key_id, "did:sage:ethereum:0xABC"));
-            assert!(!verifies(key_id, "did:sage:solana:0xabc"));
-        }
+fn known_key(
+    did: &Did,
+    signer: &Did,
+    key: &PublicKey,
+) -> std::result::Result<PublicKey, Rejection> {
+    if did == signer {
+        Ok(key.clone())
+    } else {
+        Err(Rejection::new(
+            Reason::KeyNotEligible,
+            "the known key is not one of the DID of keyid",
+        ))
     }
+}
 
-    fn request() -> Request<()> {
-        Request::builder()
-            .method("POST")
-            .uri("https://agent-b.example/mcp")
-            .header("content-type", "application/json")
-            .header("x-sage-did", "did:sage:ethereum:0xabc")
-            .header("date", "Tue, 01 Sep 2026 12:00:00 GMT")
-            .body(())
-            .unwrap()
+/// Step 6.
+fn check_signature(
+    key: &PublicKey,
+    signature: &ReceivedSignature,
+    base: &str,
+) -> std::result::Result<(), Rejection> {
+    let algorithm = algorithm_for(key.key_type()).identifier();
+    let named = signature.params().alg.as_deref();
+    if named.is_some_and(|alg| alg != algorithm) {
+        return Err(Rejection::new(
+            Reason::Algorithm,
+            "alg is not the algorithm of the key",
+        ));
     }
-
-    #[test]
-    fn strict_round_trip_and_replay() {
-        for kt in [KeyType::Ed25519, KeyType::Secp256k1, KeyType::P256] {
-            let kp = KeyPair::generate(kt).unwrap();
-            let signer = HttpSigner::new(kp.clone()).with_key_id("did:sage:ethereum:0xabc#key-1");
-            let signed = signer.sign_request(request(), Some(b"{}")).unwrap();
-            let verifier = HttpVerifier::new(kp.public_key().clone());
-            let opts = VerifyOptions::strict_request().expected_did("did:sage:ethereum:0xabc");
-            verifier
-                .verify_request_with(&signed, Some(b"{}"), &opts)
-                .unwrap();
-            // same nonce again: replay
-            assert!(verifier
-                .verify_request_with(&signed, Some(b"{}"), &opts)
-                .is_err());
-            // tampered body
-            let v2 = HttpVerifier::new(kp.public_key().clone());
-            assert!(v2
-                .verify_request_with(&signed, Some(b"{ }"), &opts)
-                .is_err());
-            // wrong DID expectation
-            let v3 = HttpVerifier::new(kp.public_key().clone());
-            assert!(v3
-                .verify_request_with(
-                    &signed,
-                    Some(b"{}"),
-                    &VerifyOptions::strict_request().expected_did("did:sage:ethereum:0xdef")
-                )
-                .is_err());
-        }
-    }
-
-    #[test]
-    fn response_bound_to_request() {
-        let a = KeyPair::generate(KeyType::Ed25519).unwrap();
-        let b = KeyPair::generate(KeyType::Ed25519).unwrap();
-        let req = HttpSigner::new(a.clone())
-            .with_key_id("did:sage:ethereum:0xabc")
-            .sign_request(request(), Some(b"{}"))
-            .unwrap();
-        let resp = Response::builder()
-            .status(200)
-            .header("content-type", "application/json")
-            .body(())
-            .unwrap();
-        let body = br#"{"ok":true}"#;
-        let signed = HttpSigner::new(b.clone())
-            .with_key_id("did:sage:ethereum:0xbbb#key-1")
-            .sign_response(resp, &req, Some(body))
-            .unwrap();
-        let input = signed.headers()["signature-input"].to_str().unwrap();
-        assert!(input.contains("\"@method\";req") && input.contains("\"signature\";req"));
-        let verifier = HttpVerifier::new(b.public_key().clone());
-        verifier
-            .verify_response(
-                &signed,
-                &req,
-                Some(body),
-                &VerifyOptions::strict_response().expected_did("did:sage:ethereum:0xbbb"),
-            )
-            .unwrap();
-        // a different request does not verify
-        let other = request();
-        assert!(verifier
-            .verify_response(
-                &signed,
-                &other,
-                Some(body),
-                &VerifyOptions::strict_response()
-            )
-            .is_err());
-    }
-
-    #[test]
-    fn time_limits_are_inclusive() {
-        let now = 1_788_609_600;
-        let opts = VerifyOptions {
-            max_clock_skew: Duration::from_secs(60),
-            ..Default::default()
-        };
-        for (created, expires, accepted) in [
-            (now, None, true),
-            (now - 300, None, true),
-            (now - 301, None, false),
-            (now + 60, None, true),
-            (now + 61, None, false),
-            (i64::MIN, None, false),
-            (i64::MAX, None, false),
-            (now, Some(now), true),
-            (now, Some(now - 1), false),
-            (now, Some(i64::MIN), false),
-            (now, Some(i64::MAX), true),
-        ] {
-            let params = SignatureParams {
-                created: Some(created),
-                expires,
-                ..Default::default()
-            };
-            assert_eq!(
-                check_times(&params, &opts, now).is_ok(),
-                accepted,
-                "{created} {expires:?}"
-            );
-        }
-        assert!(check_times(&SignatureParams::default(), &opts, now).is_err());
-    }
+    Signature::from_bytes(key.key_type(), signature.signature())
+        .and_then(|bytes| key.verify(base.as_bytes(), &bytes))
+        .map_err(|_| Rejection::new(Reason::Signature, "the signature does not verify"))
 }

@@ -8,13 +8,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
+  contentDigest,
   initSync,
   jcsCanonicalize,
   WasmHttpSigner,
-  WasmHttpVerifier,
   WasmKeyPair,
   WasmKeyType,
-  WasmVerifyOptions,
+  WasmSignature,
 } from '../../pkg/sage_crypto_core.js';
 
 initSync({
@@ -26,49 +26,11 @@ const OTHER = 'did:sage:ethereum:0x2222222222222222222222222222222222222222';
 const URL_B = 'https://agent-b.example/mcp';
 const BODY = new TextEncoder().encode('{"amount":1}');
 const EMPTY = new Uint8Array();
-const NO_HEADERS = '{}';
 
-const merge = (...headers) => JSON.stringify(Object.assign({}, ...headers));
-
-/** A signed request, its signed response, and functions that verify them. */
-function exchange() {
-  const keyPair = new WasmKeyPair(WasmKeyType.Ed25519);
+function makeSigner(keyPair, keyId = `${DID}#key-1`) {
   const signer = new WasmHttpSigner(keyPair);
-  signer.setKeyId(`${DID}#key-1`);
-  const request = JSON.parse(signer.signRequest('POST', URL_B, NO_HEADERS, BODY));
-  const response = JSON.parse(
-    signer.signResponse('POST', URL_B, merge(request), 200, NO_HEADERS, BODY),
-  );
-  const verifier = new WasmHttpVerifier(keyPair.getPublicKey());
-  const options = (replayCheck) => {
-    const strict = new WasmVerifyOptions();
-    strict.strict = true;
-    strict.disableReplayCheck = !replayCheck;
-    return strict;
-  };
-  return {
-    request(extra = {}, body = BODY, replayCheck = false) {
-      const headers = merge(request, extra);
-      verifier.verifyRequest('POST', URL_B, headers, body, options(replayCheck));
-    },
-    response(extra = {}, body = BODY) {
-      const headers = merge(response, extra);
-      verifier.verifyResponse(
-        'POST', URL_B, merge(request), 200, headers, body, options(false),
-      );
-    },
-  };
-}
-
-/** Runs `check` with `Date.now()` moved by `seconds`. */
-function later(seconds, check) {
-  const now = Date.now;
-  Date.now = () => now() + seconds * 1000;
-  try {
-    check();
-  } finally {
-    Date.now = now;
-  }
+  signer.setKeyId(keyId);
+  return signer;
 }
 
 /** `check` must throw the error type of the package, not a trap. */
@@ -76,37 +38,64 @@ function refuses(check, message) {
   assert.throws(check, (error) => message.test(error.message));
 }
 
-test('a signed message is accepted while it is fresh', () => {
-  const { request, response } = exchange();
-  for (const verify of [request, response]) {
-    verify();
-    later(290, verify);
-    later(310, () => refuses(verify, /expired/));
-    later(-310, () => refuses(verify, /future/));
+/** Whether `headers` sign the lines of `values` in their order. */
+function verifies(keyPair, headers, values) {
+  const input = headers['signature-input'].slice('sig1='.length);
+  const lines = values.map(([name, value]) => `${name}: ${value}`);
+  const base = [...lines, `"@signature-params": ${input}`].join('\n');
+  const bytes = Buffer.from(headers.signature.slice('sig1=:'.length, -1), 'base64');
+  return keyPair.verifyString(base, WasmSignature.fromBytes(keyPair.keyType, bytes));
+}
+
+test('a request and its response are signed at the time of JavaScript', () => {
+  for (const type of [WasmKeyType.Ed25519, WasmKeyType.Secp256k1]) {
+    const keyPair = new WasmKeyPair(type);
+    const signer = makeSigner(keyPair);
+    const before = Math.floor(Date.now() / 1000);
+    const request = JSON.parse(signer.signRequest('POST', URL_B, '{}', BODY));
+    const after = Math.floor(Date.now() / 1000);
+    const created = Number(/;created=(\d+);/.exec(request['signature-input'])[1]);
+    assert.ok(before <= created && created <= after);
+    assert.equal(request['content-digest'], contentDigest(BODY));
+    const target = [
+      ['"@method"', 'POST'],
+      ['"@target-uri"', URL_B],
+      ['"@authority"', 'agent-b.example'],
+      ['"content-digest"', request['content-digest']],
+    ];
+    assert.ok(verifies(keyPair, request, target));
+
+    const response = JSON.parse(
+      signer.signResponse('POST', URL_B, JSON.stringify(request), 200, '{}', EMPTY),
+    );
+    const ofRequest = target.map(([name, value]) => [`${name};req`, value]);
+    const signature = ['"signature";req', request.signature];
+    assert.ok(
+      verifies(keyPair, response, [['"@status"', '200'], ...ofRequest, signature]),
+    );
+    assert.equal(response['content-digest'], undefined);
   }
 });
 
-test('a nonce is accepted once', () => {
-  const { request } = exchange();
-  request({}, BODY, true);
-  refuses(() => request({}, BODY, true), /nonce already used/);
-});
-
-test('a body must match its covered digest', () => {
-  const { request, response } = exchange();
-  for (const verify of [request, response]) {
-    refuses(() => verify({}, new TextEncoder().encode('{}')), /content-digest mismatch/);
-    refuses(() => verify({}, EMPTY), /content-digest mismatch/);
-  }
-});
-
-test('X-SAGE-DID must name the signer', () => {
-  const { request, response } = exchange();
-  for (const verify of [request, response]) {
-    verify({ 'x-sage-did': DID });
-    refuses(() => verify({ 'x-sage-did': OTHER }), /X-SAGE-DID does not match/);
-    refuses(() => verify({ 'x-sage-did': `${DID}é` }), /x-sage-did is not visible ASCII/);
-  }
+test('only a message that a verifier accepts is signed', () => {
+  const keyPair = new WasmKeyPair(WasmKeyType.Ed25519);
+  const signer = makeSigner(keyPair);
+  const sign = (headers, url = URL_B) =>
+    signer.signRequest('POST', url, JSON.stringify(headers), BODY);
+  sign({ 'x-sage-did': DID });
+  refuses(() => sign({ 'x-sage-did': OTHER }), /X-SAGE-DID/);
+  refuses(() => sign({ 'x-sage-did': `${DID}é` }), /visible ASCII/);
+  refuses(() => sign({ 'content-digest': contentDigest(EMPTY) }), /Content-Digest/);
+  refuses(() => sign({ signature: 'sig1=:AAAA:' }), /already has a signature/);
+  refuses(() => sign({}, '/mcp'), /target URI/);
+  refuses(
+    () => signer.signResponse('POST', URL_B, '{}', 200, '{}', BODY),
+    /no signature/,
+  );
+  refuses(
+    () => makeSigner(keyPair, 'key-1').signRequest('POST', URL_B, '{}', BODY),
+    /keyid/,
+  );
 });
 
 test('JSON nesting is limited to 128', () => {

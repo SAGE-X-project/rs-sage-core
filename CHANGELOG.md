@@ -48,6 +48,13 @@
   implements; the crate has no chain client.
 - `Rejection`, an error whose text is always `authentication failed`. Its
   `reason()` and `detail()` are for the local log.
+- `rfc9421::{VerifierSettings, Expect, Verified}`, the settings of
+  `HttpVerifier`, what the caller expects of one message, and the result.
+- `HttpVerifier::{verify_request_with_known_key,
+  verify_response_with_known_key}` for a key that the caller knows by other
+  means, such as a P-256 key. They read no registry record.
+- `Clock` and `SystemClock`: a verifier takes the time from a clock that the
+  caller can give.
 - `rfc9421::ReceivedSignature` reads the signature of a message without
   verifying it: the label, the covered components and the parameters.
 - `rfc9421::external_uri` joins the configured external origin of a service and
@@ -82,8 +89,27 @@
   and an identifier of non-empty segments of letters, digits, `-`, `.`, `_` and
   `~`, separated by `:`. Cut the fragment off a `keyid` before you pass it, or
   use `did::KeyRef`.
-- `VerifyOptions::expected_did` is compared in canonical form, so that
-  `did:sage:eth:…` also names `did:sage:ethereum:…`.
+- `HttpVerifier` verifies as sage-spec 0.9.0-draft.1.1, 03 §5 says, and no
+  check can be switched off:
+  - `HttpVerifier::new` takes a `did::RecordResolver` and `VerifierSettings`
+    instead of a public key. The key comes from the registry record of the DID
+    in `keyid`; see `did::evaluate`.
+  - `verify_request(&request, body, &expect)` and `verify_response(&response,
+    body, &request, &expect)` return `Verified` or a `Rejection`. Answer every
+    `Rejection` with 401 and `authentication failed`; log its `reason()`.
+  - `max_age` is at most 300 seconds (the default) and `max_clock_skew` at most
+    300 (default 60; it was 300). `expires` must be after `created`.
+  - A nonce is reserved last and for the DID of the signer, so the fragment of
+    `keyid` makes no difference. A request that is refused does not use it up.
+  - The expected DID is compared in canonical form, so that `did:sage:eth:…`
+    also names `did:sage:ethereum:…`.
+- `ReplayGuard` has the method `reserve`, which returns a `ReplayError` instead
+  of a flag; its documentation says what a store of a host must do.
+  `MemoryReplayGuard::new` takes a clock. It keeps a nonce for 600 seconds
+  after `created`, refuses when it is full (16,384 nonces of one signer and
+  131,072 in all, or the values of `with_limits`), and refuses signatures that
+  were created before it, plus the clock skew. Make one verifier when the
+  process starts: it accepts requests `max_clock_skew` later.
 - `Signature-Input`, `Signature` and `Content-Digest` are read by sage-spec
   0.9.0-draft.1.1, 03 §1 and §2: one label, unless the caller names one, each
   value in its one serialisation, one line for each of these fields and for
@@ -101,22 +127,12 @@
   verifier accepts and return an error for the rest. Set a `did:sage` DID with
   `with_key_id` before you sign; give `sign_response` the signed request. A
   message that has a signature is not signed again.
-- HTTP message signatures, in Rust, C and WebAssembly:
-  - An absent body counts as an empty one. A message that covers the
-    `Content-Digest` of a body that is not empty is refused when the caller
-    gives no body; this includes `HttpVerifier::verify_request`, which takes
-    none. Give the body to `verify_request_with` or `verify_response`.
-  - `created` is required, also with `without_age_check`. Times are compared
-    over the whole range of `i64`.
-  - `X-SAGE-DID` is compared with the DID of `keyid` in responses too, and in
-    canonical form. A value that is not visible ASCII and a repeated field are
-    refused, and so is a repeated `Content-Digest` that is covered.
+- `X-SAGE-DID` must name the DID of `keyid` in requests and in responses. They
+  are compared in canonical form.
 - `jcs::canonicalize`, `sage_jcs_canonicalize` and `jcsCanonicalize` read 128
   levels of nesting and refuse deeper JSON.
-- The C functions refuse a NULL buffer with a length that is not 0, and an
-  `expected_did` that is not valid UTF-8. Signing returns an error when a
-  header it adds is not visible ASCII, in C and in WebAssembly.
-- `ValidationContext::validate_timestamp` covers the whole range of `i64`.
+- The C functions refuse a NULL buffer with a length that is not 0, and a
+  response status over 65535 or below 0.
 - `X25519KeyPair::diffie_hellman` returns an error when the shared value is
   all zero, which happens for low-order peer public keys. It previously
   returned the zero value. SAGE 0.10.0 requires rejecting it; the 0.10.0
@@ -133,11 +149,19 @@
   `rfc9421::dictionary` and `rfc9421::canonicalize`. Use
   `rfc9421::ReceivedSignature` to read a signature, `did::KeyRef` for a
   `keyid`, and `HttpSigner::signature_base` to see the signed text.
-- `VerifyOptions::{required_components, require_content_digest, require_nonce,
-  require_request_binding}`: these checks are always made.
+- `rfc9421::{VerifyOptions, DEFAULT_MAX_AGE}` with every option, and
+  `HttpVerifier::{verify_request_with, public_key}`. Use `VerifierSettings` and
+  `Expect`. `MemoryReplayGuard::{len, is_empty}` have no replacement.
+- C: `SageVerifyOptions`, `sage_http_verifier_new`, `sage_http_verifier_free`,
+  `sage_http_verifier_verify_request`, `sage_http_verifier_verify_request_with`
+  and `sage_http_verifier_verify_response`. WebAssembly: `WasmHttpVerifier` and
+  `WasmVerifyOptions`. They took a public key and no registry record. Verify in
+  Rust or with the Go core until functions that take a record replace them.
+- The module `validation`, which nothing in the crate used. `did::Did::parse`
+  and `HttpVerifier` apply the limits of the specification.
 
 ### Fixed
-- Signing and verifying HTTP messages works in WebAssembly: the time comes
+- Signing HTTP messages works in WebAssembly: the time comes
   from `Date.now()`. CI runs the package in Node.
 
 ### Dependency compatibility

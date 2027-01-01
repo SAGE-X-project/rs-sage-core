@@ -28,8 +28,9 @@ mod http_signatures;
 mod input;
 mod primitives;
 
-use http_signatures::{rfc9421, Policy};
+use http_signatures::rfc9421;
 use input::Unusable;
+use sage_crypto_core::Rejection;
 use serde::Deserialize;
 use serde_json::Value;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -152,6 +153,16 @@ fn refused(verdict: Verdict) -> Outcome {
     }
 }
 
+/// The outcome of a reject vector that names the reason.
+fn refused_with(code: &str, verdict: Result<(), Rejection>) -> Result<Outcome, Unusable> {
+    Ok(match verdict {
+        Err(e) if e.reason().as_str() != code => {
+            Outcome::Fail(format!("refused with {}, want {code}", e.reason()))
+        }
+        other => refused(other.map_err(|e| e.detail().into())),
+    })
+}
+
 /// The outcome of an accept vector from the list of differences.
 fn reproduced(differences: Vec<String>) -> Outcome {
     if differences.is_empty() {
@@ -186,17 +197,8 @@ fn jcs_vectors() {
 }
 
 #[test]
-#[ignore = "not complete yet; run with --ignored"]
 fn rfc9421_vectors() {
-    run_suite("rfc9421", "rfc9421", |v| rfc9421(Policy::Strict, v));
-}
-
-#[test]
-#[ignore = "not complete yet; run with --ignored"]
-fn rfc9421_vectors_with_default_options() {
-    run_suite("rfc9421", "rfc9421/default", |v| {
-        rfc9421(Policy::Default, v)
-    });
+    run_suite("rfc9421", "rfc9421", rfc9421);
 }
 
 #[test]

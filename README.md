@@ -19,7 +19,7 @@ Core cryptographic library for SAGE (Secure Agent Guarantee Engine) written in R
 
 - **RFC 9421 HTTP Message Signatures** (sage-spec profile)
   - Request signing with `Content-Digest`, `nonce` and DID `keyid`; response signing bound to the request (`;req`)
-  - Verification policies (`VerifyOptions::strict_request` / `strict_response`), replay guard, freshness window
+  - Verification with the key that the registry record of the signer gives, a time window and a replay guard. The host reads the registry (`did::RecordResolver`)
   - Algorithm identifiers `ed25519`, `es256k`, `ecdsa-p256-sha256`
 
 - **HPKE & Secure Communication (Phase 4)** 🆕
@@ -75,14 +75,25 @@ let jwk = keypair.public_key().export(KeyFormat::Jwk)?;
 let pem = keypair.public_key().to_pem()?;
 
 // HTTP Message Signatures (RFC 9421)
-use sage_crypto_core::rfc9421::{HttpSigner, SignatureParams};
-let params = SignatureParams {
-    key_id: Some("my-key".to_string()),
-    alg: Some("ed25519".to_string()),
-    created: Some(chrono::Utc::now().timestamp()),
-    ..Default::default()
+use sage_crypto_core::rfc9421::{external_uri, Expect, HttpSigner, HttpVerifier, VerifierSettings};
+
+let signer = HttpSigner::new(keypair).with_key_id("did:sage:ethereum:0x…#key-1");
+let mut request = signer.sign_request(request, Some(body))?;
+
+// `registry` implements `did::RecordResolver`. Make one verifier when the process
+// starts and keep it: it remembers the nonces, and refuses requests that were
+// created before it (plus the clock skew).
+let settings = VerifierSettings {
+    authorities: vec!["agent-b.example".into()],
+    ..VerifierSettings::default()
 };
-// Note: HttpSigner implementation depends on specific use case
+let verifier = HttpVerifier::new(registry, settings)?;
+*request.uri_mut() = external_uri("https://agent-b.example", request.uri())?;
+match verifier.verify_request(&request, body, &Expect::default()) {
+    Ok(verified) => println!("signed by {}", verified.signer()),
+    // Answer 401 and "authentication failed" in every case.
+    Err(refused) => eprintln!("{}: {}", refused.reason(), refused.detail()),
+}
 ```
 
 ### FFI (C API for Go integration)
@@ -213,8 +224,8 @@ cargo test --test security_tests
 # Run edge case tests
 cargo test --test edge_cases
 
-# Run RFC 9421 compliance tests
-cargo test --test rfc9421_compliance
+# Run HTTP signature verification tests
+cargo test --test rfc9421_verification
 ```
 
 ## Integration with Go

@@ -69,6 +69,8 @@ pub struct KeyEntry {
     pub created_at: i64,
 }
 
+// The C header has codes of its own.
+/// cbindgen:ignore
 impl KeyEntry {
     /// `key_type` of a secp256k1 key.
     pub const SECP256K1: u8 = 0;

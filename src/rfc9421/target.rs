@@ -78,6 +78,14 @@ impl Target {
     }
 }
 
+/// Whether `text` is an authority in its normal form, for `https` or `http`.
+pub(super) fn is_normal_authority(text: &str) -> bool {
+    ["https", "http"].iter().any(|scheme| {
+        Target::parse(format!("{scheme}://{text}/"))
+            .is_ok_and(|target| target.authority() == text && target.has_normal_authority())
+    })
+}
+
 /// The host and, when there is a colon after it, the port.
 fn split_port(authority: &str) -> Option<(&str, Option<&str>)> {
     let end = match authority.strip_prefix('[') {

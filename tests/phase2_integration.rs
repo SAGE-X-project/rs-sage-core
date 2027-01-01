@@ -6,14 +6,15 @@
 use http::Request;
 use sage_crypto_core::crypto::{CryptoManager, MemoryKeyStorage};
 use sage_crypto_core::did::{
-    generate_did_from_pubkey, DIDDocument, DIDResolver, MemoryDIDResolver, VerificationMethod,
+    generate_did_from_pubkey, generate_key_pop, DIDDocument, DIDExt, DIDResolver, Did, KeyEntry,
+    MemoryDIDResolver, Record, RecordResolver, ResolvedRecord, VerificationMethod,
     VerificationReference,
 };
-use sage_crypto_core::rfc9421::{HttpSigner, HttpVerifier, VerifyOptions};
-use sage_crypto_core::{KeyPair, KeyType};
+use sage_crypto_core::rfc9421::{Expect, HttpSigner, HttpVerifier, VerifierSettings};
+use sage_crypto_core::{Clock, KeyPair, KeyType, Result, SystemClock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-
-use sage_crypto_core::did::DIDExt;
+use std::time::Duration;
 
 /// A request with a body, signed under `keyid = did`.
 fn signed_request(keypair: &KeyPair, did: &str, body: &[u8]) -> Request<()> {
@@ -30,14 +31,59 @@ fn signed_request(keypair: &KeyPair, did: &str, body: &[u8]) -> Request<()> {
         .unwrap()
 }
 
-/// Verifies the request under the strict policy for `did`.
+/// The record of an agent with one key, as the registry would give it, and the
+/// time: an hour earlier when it is read for the first time.
+struct Host {
+    record: Record,
+    started: AtomicBool,
+}
+
+impl RecordResolver for Host {
+    fn resolve(&self, _: &Did) -> Result<ResolvedRecord> {
+        let read_at = SystemClock.now()?.as_secs() as i64;
+        Ok(ResolvedRecord {
+            record: self.record.clone(),
+            read_at,
+        })
+    }
+}
+
+impl Clock for Host {
+    fn now(&self) -> Result<Duration> {
+        let now = SystemClock.now()?;
+        let started = self.started.swap(true, Ordering::SeqCst);
+        Ok(now - Duration::from_secs(if started { 0 } else { 3600 }))
+    }
+}
+
+/// Verifies the request as one of `did`, whose record lists `keypair`.
 fn verifies(keypair: &KeyPair, did: &str, request: &Request<()>, body: &[u8]) -> bool {
-    HttpVerifier::new(keypair.public_key().clone())
-        .verify_request_with(
-            request,
-            Some(body),
-            &VerifyOptions::strict_request().expected_did(did),
-        )
+    let key_type = match keypair.key_type() {
+        KeyType::Secp256k1 => KeyEntry::SECP256K1,
+        _ => KeyEntry::ED25519,
+    };
+    let host = Arc::new(Host {
+        record: Record {
+            did: did.into(),
+            is_active: true,
+            keys: vec![KeyEntry {
+                key_type,
+                key_data: keypair.public_key_bytes(),
+                signature: generate_key_pop(did, keypair).unwrap(),
+                ..KeyEntry::default()
+            }],
+            ..Record::default()
+        },
+        started: AtomicBool::new(false),
+    });
+    let settings = VerifierSettings {
+        clock: host.clone(),
+        ..VerifierSettings::default()
+    };
+    let expect = Expect::from_signer(Did::parse(did).unwrap());
+    HttpVerifier::new(host, settings)
+        .unwrap()
+        .verify_request(request, body, &expect)
         .is_ok()
 }
 

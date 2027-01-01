@@ -60,7 +60,7 @@ input.
 
 | API | Note |
 |---|---|
-| `rfc9421` general signer/verifier, canonicalizers, replay guard | 0.10.0 only provides session-bound HTTP (`completion010` HTTP methods) |
+| `rfc9421` signer, verifier and replay guard | 0.10.0 only provides session-bound HTTP (`completion010` HTTP methods) |
 | `did` resolvers, `DIDResolver`, key resolvers | `registry010::Gate` needs a trusted Source; it is not a network resolver |
 | `did` key proof-of-possession (`pop_challenge`, `generate_key_pop`, `verify_key_pop`) | `registry010::pop_challenge010` builds challenge bytes only |
 | `A2AAgentCard` proof | No 0.10.0 card verifier |

@@ -16,12 +16,12 @@ pub mod verifier;
 pub use components::{format_signature_input, SignatureComponent, SignatureParams};
 pub use digest::{content_digest, verify_content_digest};
 pub use received::ReceivedSignature;
-pub use replay::{MemoryReplayGuard, ReplayGuard};
+pub use replay::{MemoryReplayGuard, ReplayError, ReplayGuard, Reservation};
 pub use signer::{
     algorithm_for, default_request_components, default_response_components, HttpSigner,
 };
 pub use target::external_uri;
-pub use verifier::{HttpVerifier, VerifyOptions, DEFAULT_MAX_AGE};
+pub use verifier::{Expect, HttpVerifier, Verified, VerifierSettings};
 
 /// Signature algorithm identifiers for RFC 9421 (sage-spec `01-crypto.md` §3)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,38 @@ impl SignatureInput {
     pub fn build(&self) -> String {
         format_signature_input(&self.components, &self.params)
     }
+}
+
+/// A verifier for messages that a test signs now. It has no registry, and its
+/// guard has worked for an hour.
+#[cfg(all(test, any(feature = "ffi", feature = "wasm")))]
+pub(crate) fn verifier_for_tests() -> HttpVerifier {
+    use crate::did::{Did, RecordResolver, ResolvedRecord};
+    use crate::{Clock, Error, Result, SystemClock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{sync::Arc, time::Duration};
+
+    struct NoRegistry;
+    impl RecordResolver for NoRegistry {
+        fn resolve(&self, _: &Did) -> Result<ResolvedRecord> {
+            Err(Error::Other("no registry".into()))
+        }
+    }
+    /// An hour late when it is read for the first time.
+    struct Late(AtomicBool);
+    impl Clock for Late {
+        fn now(&self) -> Result<Duration> {
+            let late = self.0.swap(false, Ordering::SeqCst);
+            SystemClock
+                .now()
+                .map(|now| now - Duration::from_secs(if late { 3600 } else { 0 }))
+        }
+    }
+    let settings = VerifierSettings {
+        clock: Arc::new(Late(AtomicBool::new(true))),
+        ..VerifierSettings::default()
+    };
+    HttpVerifier::new(Arc::new(NoRegistry), settings).unwrap()
 }
 
 #[cfg(test)]
