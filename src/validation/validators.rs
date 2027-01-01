@@ -175,8 +175,8 @@ pub fn validate_nonce(nonce: &str, max_length: usize) -> Result<()> {
 
 /// Validate timestamp (check for reasonable skew)
 pub fn validate_timestamp(timestamp: i64, now: i64, max_skew_secs: i64) -> Result<()> {
-    let diff = (timestamp - now).abs();
-    if diff > max_skew_secs {
+    let diff = timestamp.abs_diff(now);
+    if i128::from(diff) > i128::from(max_skew_secs) {
         return Err(Error::ValidationError(format!(
             "Timestamp skew {diff} seconds exceeds maximum {max_skew_secs} seconds"
         )));
@@ -311,6 +311,9 @@ mod tests {
         assert!(validate_timestamp(800, now, 300).is_ok()); // -200s
         assert!(validate_timestamp(1500, now, 300).is_err()); // +500s (too far)
         assert!(validate_timestamp(400, now, 300).is_err()); // -600s (too far)
+        assert!(validate_timestamp(i64::MIN, now, 300).is_err());
+        assert!(validate_timestamp(i64::MIN + now, now, 300).is_err());
+        assert!(validate_timestamp(i64::MAX, now, 300).is_err());
     }
 
     #[test]

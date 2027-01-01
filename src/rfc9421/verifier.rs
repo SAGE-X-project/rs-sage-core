@@ -1,7 +1,10 @@
 //! HTTP message signature verification for RFC 9421 (sage-spec
 //! `03-rfc9421.md` §5).
 
+use crate::clock;
 use crate::crypto::{PublicKey, Signature, Verifier as CryptoVerifier};
+#[allow(deprecated)] // the did:sage parser of 0.9.0, which 0.10.0 replaces
+use crate::did::parse_did;
 use crate::error::{Error, Result};
 use crate::rfc9421::canonicalize::{
     build_signature_base, canonicalize_request, canonicalize_response, verify_content_digest,
@@ -13,7 +16,7 @@ use crate::rfc9421::replay::{MemoryReplayGuard, ReplayGuard};
 use crate::rfc9421::{algorithm_for, SignatureComponent, SignatureParams};
 use http::{HeaderMap, Request, Response};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Default freshness window and clock skew (5 minutes).
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_secs(300);
@@ -135,12 +138,15 @@ impl HttpVerifier {
         &self.public_key
     }
 
-    /// Verify a request with the default options and no body.
+    /// Verify a request with the default options and no body. A request that
+    /// covers the `Content-Digest` of a body that is not empty is refused;
+    /// give its body to [`HttpVerifier::verify_request_with`].
     pub fn verify_request<B>(&self, request: &Request<B>) -> Result<()> {
         self.verify_request_with(request, None, &VerifyOptions::default())
     }
 
-    /// Verify a request; `body` enables the `Content-Digest` check.
+    /// Verify a request. A covered `Content-Digest` must match `body`;
+    /// `None` counts as an empty body.
     pub fn verify_request_with<B>(
         &self,
         request: &Request<B>,
@@ -156,17 +162,7 @@ impl HttpVerifier {
         }
         check_policy(&member, body, opts)?;
         check_params(&member.params, opts, &self.public_key)?;
-        if let Some(did) = request
-            .headers()
-            .get("x-sage-did")
-            .and_then(|v| v.to_str().ok())
-        {
-            if member.params.key_id_did() != Some(did) {
-                return Err(Error::Verification(
-                    "X-SAGE-DID does not match keyid".into(),
-                ));
-            }
-        }
+        check_sage_did(request.headers(), &member.params)?;
         if !opts.expected_authorities.is_empty() {
             let covered = member.components.contains(&SignatureComponent::Authority);
             let authority = request
@@ -188,23 +184,12 @@ impl HttpVerifier {
         let values = canonicalize_request(request, &member.components)?;
         let base = build_signature_base(&values, &member.raw);
         self.public_key.verify(base.as_bytes(), &signature)?;
-        if let Some(body) = body {
-            if member
-                .components
-                .contains(&SignatureComponent::Header("content-digest".into()))
-            {
-                let header = request
-                    .headers()
-                    .get("content-digest")
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| Error::Verification("content-digest header missing".into()))?;
-                verify_content_digest(header, body)?;
-            }
-        }
+        check_body_digest(request.headers(), &member, body)?;
         self.check_replay(&label, &member.params, opts)
     }
 
-    /// Verify a response bound to its request.
+    /// Verify a response bound to its request. A covered `Content-Digest` must
+    /// match `body`; `None` counts as an empty body.
     pub fn verify_response<B, R>(
         &self,
         response: &Response<B>,
@@ -222,22 +207,11 @@ impl HttpVerifier {
         }
         check_policy(&member, body, opts)?;
         check_params(&member.params, opts, &self.public_key)?;
+        check_sage_did(response.headers(), &member.params)?;
         let values = canonicalize_response(response, Some(request), &member.components)?;
         let base = build_signature_base(&values, &member.raw);
         self.public_key.verify(base.as_bytes(), &signature)?;
-        if let Some(body) = body {
-            if member
-                .components
-                .contains(&SignatureComponent::Header("content-digest".into()))
-            {
-                let header = response
-                    .headers()
-                    .get("content-digest")
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| Error::Verification("content-digest header missing".into()))?;
-                verify_content_digest(header, body)?;
-            }
-        }
+        check_body_digest(response.headers(), &member, body)?;
         self.check_replay(&label, &member.params, opts)
     }
 
@@ -308,17 +282,96 @@ fn check_policy(
             )));
         }
     }
-    if opts.require_content_digest && body.is_some_and(|b| !b.is_empty()) {
-        let covered = member
-            .components
-            .iter()
-            .any(|c| matches!(c, SignatureComponent::Header(h) if h == "content-digest"));
-        if !covered {
-            return Err(Error::Verification("content-digest is not covered".into()));
-        }
+    if opts.require_content_digest
+        && body.is_some_and(|b| !b.is_empty())
+        && !covers_content_digest(member)
+    {
+        return Err(Error::Verification("content-digest is not covered".into()));
     }
     if opts.require_nonce && member.params.nonce.as_deref().unwrap_or("").is_empty() {
         return Err(Error::Verification("nonce is required".into()));
+    }
+    Ok(())
+}
+
+/// The value of a field that may occur at most once. A second line, and a
+/// value that is not visible ASCII, are errors.
+fn single_field<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
+    let mut lines = headers.get_all(name).iter();
+    let Some(value) = lines.next() else {
+        return Ok(None);
+    };
+    if lines.next().is_some() {
+        return Err(Error::Verification(format!("{name} occurs twice")));
+    }
+    value
+        .to_str()
+        .map(Some)
+        .map_err(|_| Error::Verification(format!("{name} is not visible ASCII")))
+}
+
+/// `X-SAGE-DID`, when the message carries it, must name the DID of `keyid`.
+fn check_sage_did(headers: &HeaderMap, params: &SignatureParams) -> Result<()> {
+    let Some(did) = single_field(headers, "x-sage-did")? else {
+        return Ok(());
+    };
+    if !params
+        .key_id_did()
+        .is_some_and(|signer| same_did(signer, did))
+    {
+        return Err(Error::Verification(
+            "X-SAGE-DID does not match keyid".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether two DIDs are equal in canonical form (`06-did-sage.md` §2): the
+/// chain name may be an alias or in another case, the identifier is exact.
+#[allow(deprecated)] // the did:sage parser of 0.9.0, which 0.10.0 replaces
+fn same_did(a: &str, b: &str) -> bool {
+    a == b || matches!((parse_did(a), parse_did(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn covers_content_digest(member: &SignatureInputMember) -> bool {
+    member
+        .components
+        .contains(&SignatureComponent::Header("content-digest".into()))
+}
+
+/// A covered `Content-Digest` must match the body, and an absent body counts
+/// as an empty one.
+fn check_body_digest(
+    headers: &HeaderMap,
+    member: &SignatureInputMember,
+    body: Option<&[u8]>,
+) -> Result<()> {
+    if !covers_content_digest(member) {
+        return Ok(());
+    }
+    let header = single_field(headers, "content-digest")?
+        .ok_or_else(|| Error::Verification("content-digest header missing".into()))?;
+    verify_content_digest(header, body.unwrap_or_default())
+}
+
+/// The times of a signature against `now` (Unix seconds). `created` is
+/// required; every value of it has a distance from `now` that fits `u64`.
+fn check_times(params: &SignatureParams, opts: &VerifyOptions, now: i64) -> Result<()> {
+    let created = params
+        .created
+        .ok_or_else(|| Error::Verification("created is missing".into()))?;
+    let distance = now.abs_diff(created);
+    if created > now {
+        if distance > opts.max_clock_skew.as_secs() {
+            return Err(Error::Verification(
+                "signature created in the future".into(),
+            ));
+        }
+    } else if opts.max_age.is_some_and(|max| distance > max.as_secs()) {
+        return Err(Error::Verification("signature expired".into()));
+    }
+    if params.expires.is_some_and(|expires| now > expires) {
+        return Err(Error::Verification("signature expired".into()));
     }
     Ok(())
 }
@@ -328,27 +381,7 @@ fn check_params(
     opts: &VerifyOptions,
     public_key: &PublicKey,
 ) -> Result<()> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Other("system time error".into()))?
-        .as_secs() as i64;
-    if let Some(created) = params.created {
-        if let Some(max_age) = opts.max_age {
-            if now - created > max_age.as_secs() as i64 {
-                return Err(Error::Verification("signature expired".into()));
-            }
-        }
-        if created > now + opts.max_clock_skew.as_secs() as i64 {
-            return Err(Error::Verification(
-                "signature created in the future".into(),
-            ));
-        }
-    }
-    if let Some(expires) = params.expires {
-        if now > expires {
-            return Err(Error::Verification("signature expired".into()));
-        }
-    }
+    check_times(params, opts, clock::unix_seconds()?)?;
     if let Some(alg) = &params.alg {
         if alg != algorithm_for(public_key.key_type()).identifier() {
             return Err(Error::Verification(format!(
@@ -459,6 +492,40 @@ mod tests {
                 &VerifyOptions::strict_response()
             )
             .is_err());
+    }
+
+    #[test]
+    fn time_limits_are_inclusive() {
+        let now = 1_788_609_600;
+        let opts = VerifyOptions {
+            max_clock_skew: Duration::from_secs(60),
+            ..Default::default()
+        };
+        for (created, expires, accepted) in [
+            (now, None, true),
+            (now - 300, None, true),
+            (now - 301, None, false),
+            (now + 60, None, true),
+            (now + 61, None, false),
+            (i64::MIN, None, false),
+            (i64::MAX, None, false),
+            (now, Some(now), true),
+            (now, Some(now - 1), false),
+            (now, Some(i64::MIN), false),
+            (now, Some(i64::MAX), true),
+        ] {
+            let params = SignatureParams {
+                created: Some(created),
+                expires,
+                ..Default::default()
+            };
+            assert_eq!(
+                check_times(&params, &opts, now).is_ok(),
+                accepted,
+                "{created} {expires:?}"
+            );
+        }
+        assert!(check_times(&SignatureParams::default(), &opts, now).is_err());
     }
 
     #[test]

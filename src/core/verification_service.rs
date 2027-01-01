@@ -6,7 +6,7 @@
 use crate::core::{Message, VerificationOptions, VerificationResult};
 use crate::crypto::keys::PublicKey;
 use crate::error::{Error, Result};
-use crate::rfc9421::HttpVerifier;
+use crate::rfc9421::{HttpVerifier, VerifyOptions};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -197,8 +197,9 @@ impl VerificationService {
         // Create HttpVerifier with public key
         let verifier = HttpVerifier::new(public_key.clone());
 
-        // Verify the request signature
-        match verifier.verify_request(&request) {
+        // Verify the request signature, and the body when its digest is covered
+        match verifier.verify_request_with(&request, Some(&message.body), &VerifyOptions::default())
+        {
             Ok(()) => Ok(true),
             Err(e) => {
                 // Log verification failure details for debugging
@@ -253,23 +254,17 @@ impl VerificationService {
         options: &VerificationOptions,
         now: i64,
     ) -> Result<bool> {
-        let message_time = message.timestamp;
+        let distance = now.abs_diff(message.timestamp);
 
-        // Check if message is not from the future
-        if message_time > now + 60 {
-            // Allow 60 seconds clock skew
-            return Ok(false);
+        // A message from the future may be 60 seconds ahead (clock skew)
+        if message.timestamp > now {
+            return Ok(distance <= 60);
         }
 
         // Check if message is not too old
-        if let Some(max_age) = options.max_age_secs {
-            let age = now - message_time;
-            if age > max_age as i64 {
-                return Ok(false);
-            }
-        }
-
-        Ok(true)
+        Ok(options
+            .max_age_secs
+            .is_none_or(|max_age| distance <= max_age))
     }
 
     /// Verifies the nonce is valid and not reused
@@ -1342,6 +1337,49 @@ mod tests {
 
         let is_valid = service.verify_timestamp_at(&msg, &options, now).unwrap();
         assert!(is_valid); // Should be valid at boundary
+    }
+
+    #[test]
+    fn test_timestamp_far_from_now() {
+        let service = VerificationService::new();
+        let now = 1_700_000_000;
+        let options = VerificationOptions {
+            check_timestamp: true,
+            max_age_secs: Some(3600),
+            ..Default::default()
+        };
+
+        for timestamp in [i64::MIN, i64::MIN + now, i64::MAX] {
+            let msg = MessageBuilder::new().timestamp(timestamp).build().unwrap();
+            assert!(!service.verify_timestamp_at(&msg, &options, now).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_covered_body_digest_is_checked() {
+        use crate::rfc9421::SignatureComponent;
+
+        let service = VerificationService::new();
+        let keypair = KeyPair::generate(KeyType::Ed25519).unwrap();
+        let body = b"payload".to_vec();
+        let msg = MessageBuilder::new()
+            .header("content-digest", crate::rfc9421::content_digest(&body))
+            .body(body)
+            .signature_components(vec![
+                SignatureComponent::Method,
+                SignatureComponent::Header("content-digest".to_string()),
+            ])
+            .keypair(keypair.clone())
+            .build()
+            .unwrap();
+        let other = Message {
+            body: b"other".to_vec(),
+            ..msg.clone()
+        };
+        for (message, valid) in [(msg, true), (other, false)] {
+            let result = service.verify_signature(&message, keypair.public_key());
+            assert_eq!(result.unwrap(), valid);
+        }
     }
 
     #[test]
