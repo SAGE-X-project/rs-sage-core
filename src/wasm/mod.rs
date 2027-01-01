@@ -88,13 +88,15 @@ impl WasmError {
     /// `stale`. Undefined for every other error.
     #[wasm_bindgen(getter)]
     pub fn reason(&self) -> Option<String> {
-        self.refused.map(|refused| refused.reason().to_string())
+        self.refused
+            .as_ref()
+            .map(|refused| refused.reason().to_string())
     }
 
     /// The `reason` in words, for the local log.
     #[wasm_bindgen(getter)]
     pub fn detail(&self) -> Option<String> {
-        self.refused.map(|refused| refused.detail().into())
+        self.refused.as_ref().map(|refused| refused.detail().into())
     }
 }
 

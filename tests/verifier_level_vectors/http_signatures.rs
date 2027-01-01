@@ -8,7 +8,8 @@ use sage_crypto_core::did::{
     generate_key_pop, Did, KeyEntry, KeyRef, Record, RecordResolver, ResolvedRecord,
 };
 use sage_crypto_core::rfc9421::{
-    Expect, HttpSigner, HttpVerifier, SignatureComponent, SignatureParams, VerifierSettings,
+    Expect, HttpSigner, HttpVerifier, ReceivedSignature, SignatureComponent, SignatureParams,
+    VerifierSettings,
 };
 use sage_crypto_core::{Clock, Error, Rejection};
 use serde_json::Value;
@@ -102,6 +103,8 @@ impl Receiver {
         verified.map(|_| ())
     }
 
+    /// The registry has every DID, so the responder is the agent that the
+    /// response names. Without a readable name any other DID will do.
     fn response(
         &self,
         response: &Response<()>,
@@ -109,8 +112,15 @@ impl Receiver {
         request: &Asked,
         expect: &Expect,
     ) -> Result<(), Rejection> {
+        let responder = ReceivedSignature::parse(response.headers(), None)
+            .ok()
+            .and_then(|signature| KeyRef::parse(signature.params().key_id.as_deref()?).ok())
+            .map_or(Did::parse("did:sage:ethereum:0x0"), |id| {
+                Ok(id.did().clone())
+            })
+            .expect("a DID");
         self.verifier
-            .verify_response(response, body, request, expect)
+            .verify_response(response, body, request, &responder, expect)
             .map(|_| ())
     }
 

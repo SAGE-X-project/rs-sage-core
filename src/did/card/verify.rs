@@ -63,7 +63,7 @@ impl CardVerifier {
     /// How long a registry record may be used after it was read: more than 0
     /// and at most 300 seconds.
     pub fn with_max_resolution_age(self, age: Duration) -> Result<Self> {
-        if age.is_zero() || age > Duration::from_secs(MAX_RESOLUTION_AGE) {
+        if age.is_zero() || age > MAX_RESOLUTION_AGE {
             return Err(Error::InvalidInput(
                 "max_resolution_age must be in (0, 300] seconds".into(),
             ));

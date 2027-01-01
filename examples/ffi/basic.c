@@ -49,7 +49,9 @@ static int make_record(const SageKeyPair* keypair, const char* did, char* json, 
 static int http_example(const SageKeyPair* keypair) {
     const char* did = "did:sage:ethereum:0x1111111111111111111111111111111111111111";
     const char* body = "{\"amount\":1}";
-    int64_t now = (int64_t)time(NULL);
+    struct timespec clock;
+    timespec_get(&clock, TIME_UTC);
+    double now = (double)clock.tv_sec + (double)clock.tv_nsec / 1e9;
     int ok = 0;
     char json[1024];
     char signer_did[256];
@@ -80,7 +82,7 @@ static int http_example(const SageKeyPair* keypair) {
         request.headers, request.headers_count, (uint8_t*)signer_did, &signer_did_len);
     if (result == SAGE_SUCCESS && make_record(keypair, did, json, sizeof(json))) {
         signer_did[signer_did_len] = '\0';
-        SageRecord record = {(const uint8_t*)json, strlen(json), now, 60};
+        SageRecord record = {(const uint8_t*)json, strlen(json), clock.tv_sec, 60};
         SageHttpCheck check = {signer_did, now, 300, 60};
         /* A guard refuses what is older than itself. This one starts earlier,
          * as in a server that has run for an hour. */

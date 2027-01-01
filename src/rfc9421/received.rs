@@ -38,9 +38,9 @@ impl ReceivedSignature {
     /// labels are ignored only when `label` is given.
     pub fn parse(headers: &HeaderMap, label: Option<&str>) -> Result<Self, Rejection> {
         check_section(headers)?;
-        let missing = Rejection::new(Reason::Malformed, "the message has no signature");
-        let input = one_line(headers, SIGNATURE_INPUT)?.ok_or(missing)?;
-        let signature = one_line(headers, SIGNATURE)?.ok_or(missing)?;
+        let missing = || Rejection::new(Reason::Malformed, "the message has no signature");
+        let input = one_line(headers, SIGNATURE_INPUT)?.ok_or_else(missing)?;
+        let signature = one_line(headers, SIGNATURE)?.ok_or_else(missing)?;
         for name in [CONTENT_DIGEST, X_SAGE_DID] {
             one_line(headers, name)?;
         }

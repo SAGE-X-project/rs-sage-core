@@ -99,6 +99,12 @@ match verifier.verify_request(&request, body, &Expect::default()) {
 }
 ```
 
+A client calls `verify_response(&response, body, &request, &responder, &expect)`,
+where `responder` is the DID that it sent the request to. The replay store of
+`HttpVerifier::new` holds 16,384 nonces of one signer and 131,072 in all for 600
+seconds each, which allows about 27 and 218 requests per second; a busier service
+uses `MemoryReplayGuard::with_limits`.
+
 ### FFI (C API for Go integration)
 
 ```c
@@ -179,7 +185,8 @@ import * as sage from './pkg/sage_crypto_core.js';
 
 // Once, when the process starts: it remembers the nonces, and refuses requests
 // that were created before it (plus the clock skew).
-const now = () => Math.floor(Date.now() / 1000);
+const now = () => Date.now() / 1000;
+// The limits allow about 27 requests per second of one signer and 218 in all.
 const guard = new sage.WasmReplayGuard(now(), 16384, 131072);
 
 // For every request. `url` has the origin that the server is configured with.
@@ -197,6 +204,10 @@ function verify(method, url, headers, body, readRecord) {
   return signer; // now it is
 }
 ```
+
+`claimedSigner` is for requests. A client knows which agent answers and passes
+that DID to `checkResponse`, not the one that the response names. `readAt` is in
+whole seconds, rounded down; `now` has its fraction.
 
 When it throws, answer 401 and `authentication failed`, and write
 `error.reason` and `error.detail` to the local log only. In C, the same text is

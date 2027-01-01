@@ -181,7 +181,9 @@ pub struct HttpVerifier {
 
 impl HttpVerifier {
     /// A verifier with a [`MemoryReplayGuard`] of its own. It refuses requests
-    /// that were created before it was made, plus `max_clock_skew`.
+    /// that were created before it was made, plus `max_clock_skew`, and accepts
+    /// on average 27 requests per second of one signer and 218 in all; see
+    /// [`MemoryReplayGuard::new`].
     pub fn new(resolver: Arc<dyn RecordResolver>, settings: VerifierSettings) -> Result<Self> {
         let guard = MemoryReplayGuard::new(settings.clock.clone())?;
         Self::with_replay_guard(resolver, Arc::new(guard), settings)
@@ -231,7 +233,11 @@ impl HttpVerifier {
         self.request(request, body, expect, |did| known_key(did, signer, key))
     }
 
-    /// Verify the response to the signed request `request`.
+    /// Verify the response of `responder` to the signed request `request`.
+    ///
+    /// `responder` is the agent that the request was sent to, taken from where
+    /// its address came from and not from the response: a response that another
+    /// agent signed is refused.
     ///
     /// `request` is the request as it was sent, with its signature and its body,
     /// and `body` the whole body of the response as transferred. A request that
@@ -244,13 +250,21 @@ impl HttpVerifier {
         response: &Response<B>,
         body: &[u8],
         request: &Request<R>,
+        responder: &Did,
         expect: &Expect,
     ) -> std::result::Result<Verified, Rejection> {
-        self.response(response, body, request, expect, |did| self.resolve(did))
+        let resolve = |did: &Did| match did == responder {
+            true => self.resolve(did),
+            false => Err(Rejection::new(
+                Reason::PeerMismatch,
+                "keyid is not of the responder",
+            )),
+        };
+        self.response(response, body, request, expect, resolve)
     }
 
-    /// [`HttpVerifier::verify_response`] with the key of `signer` that the
-    /// caller knows. As with
+    /// [`HttpVerifier::verify_response`] with the key of the responder `signer`
+    /// that the caller knows. As with
     /// [`HttpVerifier::verify_request_with_known_key`], the registry is not
     /// read.
     pub fn verify_response_with_known_key<B, R: AsRef<[u8]>>(

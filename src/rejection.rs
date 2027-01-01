@@ -1,6 +1,7 @@
 //! The one answer for everything that verification refuses (sage-spec
 //! `03-rfc9421.md` §5, `00-overview.md` §7).
 
+use std::borrow::Cow;
 use std::fmt;
 
 /// Why a record or a message was refused, for the local log.
@@ -108,16 +109,21 @@ impl fmt::Display for Reason {
 ///
 /// `to_string` is `authentication failed` for every reason and can be sent to
 /// the peer. [`Rejection::reason`] and [`Rejection::detail`] are for the local
-/// log: an answer must not depend on them. Neither holds text of the message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// log: an answer must not depend on them. Neither holds text of the message,
+/// except that a [`RecordResolver`](crate::did::RecordResolver) may put some
+/// into its error, which is part of the detail: escape it in a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rejection {
     reason: Reason,
-    detail: &'static str,
+    detail: Cow<'static, str>,
 }
 
 impl Rejection {
-    pub(crate) fn new(reason: Reason, detail: &'static str) -> Self {
-        Rejection { reason, detail }
+    pub(crate) fn new(reason: Reason, detail: impl Into<Cow<'static, str>>) -> Self {
+        Rejection {
+            reason,
+            detail: detail.into(),
+        }
     }
 
     /// Which check refused.
@@ -126,8 +132,8 @@ impl Rejection {
     }
 
     /// What the check found, in words.
-    pub fn detail(&self) -> &'static str {
-        self.detail
+    pub fn detail(&self) -> &str {
+        &self.detail
     }
 }
 
@@ -149,11 +155,11 @@ mod tests {
         for reason in [Reason::TooLarge, Reason::Resolution, Reason::Digest] {
             let rejection = Rejection::new(reason, "a detail");
             assert_eq!(rejection.to_string(), "authentication failed");
-            assert_eq!(Error::from(rejection).to_string(), "authentication failed");
             assert_eq!(
                 (rejection.reason(), rejection.detail()),
                 (reason, "a detail")
             );
+            assert_eq!(Error::from(rejection).to_string(), "authentication failed");
             assert_eq!(reason.to_string(), reason.as_str());
         }
     }

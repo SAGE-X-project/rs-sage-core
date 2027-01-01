@@ -215,7 +215,7 @@ test('a value that is missing or out of range is an error, not a default', () =>
   refuses(() => verifyAgentCard('{}', DID, given(record)), /now/);
   rejects(() => verifyAgentCard('{}', DID, given(record), 1000), 'malformed');
   rejects(() => evaluateRecord(OTHER, given(record), 1000), 'resolution');
-  rejects(() => evaluateRecord(DID, given(record), 1061), 'resolution_stale');
+  rejects(() => evaluateRecord(DID, given(record), 1060.001), 'resolution_stale');
   assert.equal(evaluateRecord(DID, given(record), 1060).did, DID);
 
   // The limits are read when the check is used.

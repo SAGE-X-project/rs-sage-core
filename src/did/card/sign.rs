@@ -35,7 +35,8 @@ const DEFAULT_CAPABILITIES: [&str; 2] = ["message-signing", "message-verificatio
 pub fn sign_card(resolved: &ResolvedRecord, key: &KeyPair, clock: &dyn Clock) -> Result<String> {
     let record = &resolved.record;
     let did = Did::parse(&record.did)?;
-    let now = i64::try_from(clock::read(clock)?.as_secs()).unwrap_or(i64::MAX);
+    let now = clock::read(clock)?;
+    let created = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
     evaluate(&did, record, resolved.read_at, now).map_err(invalid)?;
     let keys = eligible_keys(record);
     let public = key.public_key_bytes();
@@ -51,7 +52,7 @@ pub fn sign_card(resolved: &ResolvedRecord, key: &KeyPair, clock: &dyn Clock) ->
     let signed = |signature: &[u8]| -> Result<String> {
         let proof = object([
             ("type", text(proof_type)),
-            ("created", text(timestamp(now)?)),
+            ("created", text(timestamp(created)?)),
             ("verificationMethod", text(key_id(&did, signer))),
             ("proofPurpose", text(ASSERTION)),
             ("proofValue", text(bs58::encode(signature).into_string())),

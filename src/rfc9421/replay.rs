@@ -119,14 +119,20 @@ struct Entry {
 }
 
 impl MemoryReplayGuard {
-    /// A guard for at most 16,384 nonces of one signer and 131,072 nonces. Use
-    /// the clock of the verifier.
+    /// A guard for at most 16,384 nonces of one signer and 131,072 nonces in
+    /// all. Use the clock of the verifier.
+    ///
+    /// Each nonce is kept until 600 seconds after `created`, so this guard
+    /// allows about 27 requests per second of one signer and 218 in all over any
+    /// ten minutes. More are refused with [`ReplayError::Full`]: give a busier
+    /// service its own limits with [`MemoryReplayGuard::with_limits`].
     pub fn new(clock: Arc<dyn Clock>) -> Result<Self> {
         Self::with_limits(clock, DEFAULT_PER_SIGNER, DEFAULT_TOTAL)
     }
 
     /// A guard for at most `per_signer` nonces of one signer and `total`
-    /// nonces. A nonce is kept for about ten minutes.
+    /// nonces in all. Each nonce is kept until 600 seconds after `created`: for
+    /// `n` requests per second the limit is `600 * n`.
     pub fn with_limits(clock: Arc<dyn Clock>, per_signer: usize, total: usize) -> Result<Self> {
         if per_signer == 0 || per_signer > total {
             return Err(Error::InvalidInput(

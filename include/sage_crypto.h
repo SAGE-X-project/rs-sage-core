@@ -208,9 +208,10 @@ typedef struct SageHttpCheck {
    */
   const char *expected_did;
   /**
-   * The present, in Unix seconds
+   * The present, in Unix seconds with their fraction. Every limit is exact to
+   * the precision of this value
    */
-  int64_t now;
+  double now;
   /**
    * Largest age of a signature in seconds, 1 to 300 (300 is usual)
    */
@@ -243,8 +244,8 @@ typedef struct SageRecord {
    */
   size_t json_len;
   /**
-   * When the registry was read, in Unix seconds. A cache keeps the time of
-   * the read
+   * When the registry was read, in Unix seconds, rounded down. A cache keeps
+   * the time of the read
    */
   int64_t read_at;
   /**
@@ -333,17 +334,19 @@ void sage_clear_error(void);
 
 /**
  * Create a replay guard that holds at most `per_signer` nonces of one signer
- * and `total` nonces, each for ten minutes after `created`. 16384 and 131072
- * are usual; a request for which there is no room is refused.
+ * and `total` nonces in all, each until 600 seconds after `created`. A request
+ * for which there is no room is refused, so for `n` requests per second the
+ * limit is `600 * n`: 16384 and 131072 allow about 27 per second of one signer
+ * and 218 in all.
  *
- * `now` is the present in Unix seconds. The guard knows nothing of the time
- * before, so it refuses requests that were created before `now` plus
- * `max_skew`.
+ * `now` is the present in Unix seconds with their fraction. The guard knows
+ * nothing of the time before, so it refuses requests that were created before
+ * `now` plus `max_skew`.
  *
  * # Safety
  * `out` must be a valid pointer.
  */
-SageResult sage_replay_guard_new(int64_t now,
+SageResult sage_replay_guard_new(double now,
                                  size_t per_signer,
                                  size_t total,
                                  struct SageReplayGuard **out);
@@ -360,6 +363,9 @@ void sage_replay_guard_free(struct SageReplayGuard *guard);
  * The DID that the signature in `headers` names, in canonical form and
  * without NUL. Nothing is verified: read the record of this DID, then check
  * the message with it.
+ *
+ * Use it for requests. A client knows who answers its request and gives
+ * that DID to `sage_http_check_response`, not the one that the response names.
  *
  * # Safety
  * `headers` must point to `headers_count` entries; buffer convention for `out`.
@@ -446,7 +452,7 @@ SageResult sage_http_check_response_with_known_key(const struct SageHttpRequest 
  */
 SageResult sage_record_evaluate(const char *did,
                                 const struct SageRecord *record,
-                                int64_t now,
+                                double now,
                                 struct SageAgentKeys *out);
 
 /**
@@ -467,7 +473,7 @@ SageResult sage_card_check(const unsigned char *card,
                            size_t card_len,
                            const char *wanted_did,
                            const struct SageRecord *record,
-                           int64_t now);
+                           double now);
 
 /**
  * Export a key pair to a specific format
@@ -700,7 +706,8 @@ enum SageKeyType sage_keypair_get_type(const struct SageKeyPair *keypair);
  * - `keypair` is a valid pointer
  * - `out_private_key` is a valid pointer with sufficient space (32 bytes)
  * - `private_key_len` is a valid pointer
- * - `out_public_key` is a valid pointer with sufficient space (32-33 bytes)
+ * - `out_public_key` is a valid pointer with sufficient space (32 bytes for
+ *   Ed25519, 65 bytes for secp256k1 and P-256)
  * - `public_key_len` is a valid pointer
  */
 SageResult sage_keypair_export(const struct SageKeyPair *keypair,

@@ -33,8 +33,9 @@ pub struct SageHttpCheck {
     /// The DID of the signer. A server that does not know it yet asks
     /// `sage_http_claimed_signer`
     pub expected_did: *const c_char,
-    /// The present, in Unix seconds
-    pub now: i64,
+    /// The present, in Unix seconds with their fraction. Every limit is exact to
+    /// the precision of this value
+    pub now: f64,
     /// Largest age of a signature in seconds, 1 to 300 (300 is usual)
     pub max_age: u64,
     /// How many seconds `created` may be in the future, 0 to 300 (60 is usual)
@@ -57,8 +58,8 @@ pub struct SageRecord {
     pub json: *const c_uchar,
     /// Length of `json`
     pub json_len: size_t,
-    /// When the registry was read, in Unix seconds. A cache keeps the time of
-    /// the read
+    /// When the registry was read, in Unix seconds, rounded down. A cache keeps
+    /// the time of the read
     pub read_at: i64,
     /// How many seconds the record may be used for after that, 1 to 300 (60 is
     /// usual)
@@ -152,7 +153,7 @@ unsafe fn check_response(
 unsafe fn keys_of(
     did: *const c_char,
     record: *const SageRecord,
-    now: i64,
+    now: f64,
 ) -> Result<SageAgentKeys> {
     let agent = record_of(record)?.evaluate(&did_of(did)?, At::new(now)?)?;
     let bytes = agent.signing_key().to_bytes();
@@ -171,25 +172,27 @@ unsafe fn check_card(
     card: Result<&[u8]>,
     wanted: *const c_char,
     record: *const SageRecord,
-    now: i64,
+    now: f64,
 ) -> Result<()> {
     bindings::check_card(card?, &did_of(wanted)?, record_of(record)?, At::new(now)?)?;
     Ok(())
 }
 
 /// Create a replay guard that holds at most `per_signer` nonces of one signer
-/// and `total` nonces, each for ten minutes after `created`. 16384 and 131072
-/// are usual; a request for which there is no room is refused.
+/// and `total` nonces in all, each until 600 seconds after `created`. A request
+/// for which there is no room is refused, so for `n` requests per second the
+/// limit is `600 * n`: 16384 and 131072 allow about 27 per second of one signer
+/// and 218 in all.
 ///
-/// `now` is the present in Unix seconds. The guard knows nothing of the time
-/// before, so it refuses requests that were created before `now` plus
-/// `max_skew`.
+/// `now` is the present in Unix seconds with their fraction. The guard knows
+/// nothing of the time before, so it refuses requests that were created before
+/// `now` plus `max_skew`.
 ///
 /// # Safety
 /// `out` must be a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn sage_replay_guard_new(
-    now: i64,
+    now: f64,
     per_signer: size_t,
     total: size_t,
     out: *mut *mut SageReplayGuard,
@@ -217,6 +220,9 @@ pub unsafe extern "C" fn sage_replay_guard_free(guard: *mut SageReplayGuard) {
 /// The DID that the signature in `headers` names, in canonical form and
 /// without NUL. Nothing is verified: read the record of this DID, then check
 /// the message with it.
+///
+/// Use it for requests. A client knows who answers its request and gives
+/// that DID to `sage_http_check_response`, not the one that the response names.
 ///
 /// # Safety
 /// `headers` must point to `headers_count` entries; buffer convention for `out`.
@@ -326,7 +332,7 @@ pub unsafe extern "C" fn sage_http_check_response_with_known_key(
 pub unsafe extern "C" fn sage_record_evaluate(
     did: *const c_char,
     record: *const SageRecord,
-    now: i64,
+    now: f64,
     out: *mut SageAgentKeys,
 ) -> SageResult {
     if out.is_null() {
@@ -354,7 +360,7 @@ pub unsafe extern "C" fn sage_card_check(
     card_len: size_t,
     wanted_did: *const c_char,
     record: *const SageRecord,
-    now: i64,
+    now: f64,
 ) -> SageResult {
     code(check_card(body_of(card, card_len), wanted_did, record, now))
 }

@@ -78,7 +78,7 @@ impl RecordResolver for Registry {
 fn did_record(v: &Vector) -> Result<Outcome, Unusable> {
     let record = registry_record(&v.input["record"])?;
     let wanted = did::Did::parse(&record.did).map_err(|e| unusable(e.to_string()))?;
-    let agent = did::evaluate(&wanted, &record, 1, 1);
+    let agent = did::evaluate(&wanted, &record, 1, Duration::from_secs(1));
     if v.is_reject() {
         return refused_with(text(&v.output, "code")?, agent.map(|_| ()));
     }

@@ -11,7 +11,7 @@ use sage_crypto_core::rfc9421::{
     Expect, HttpSigner, HttpVerifier, MemoryReplayGuard, ReceivedSignature, ReplayError,
     ReplayGuard, Reservation, SignatureComponent, SignatureParams, VerifierSettings,
 };
-use sage_crypto_core::{Clock, KeyPair, KeyType, Reason, Result};
+use sage_crypto_core::{Clock, Error, KeyPair, KeyType, Reason, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,7 +36,7 @@ fn a_signed_request_and_its_response_are_verified() {
         let other = host.signed(2);
         let refused = host
             .verifier
-            .verify_response(&answer, BODY, &other, &expect);
+            .verify_response(&answer, BODY, &other, &responder(), &expect);
         assert_eq!(reason(refused).unwrap_err(), Reason::Signature);
     }
 }
@@ -162,10 +162,88 @@ fn a_host_can_narrow_the_windows() {
 #[test]
 fn a_record_is_used_for_60_seconds_by_default() {
     let host = Host::new(KeyType::Ed25519);
-    for (age, want) in [(60, None), (61, Some(Reason::ResolutionStale))] {
-        host.change_record(|record| record.read_at = NOW - age);
-        assert_eq!(host.check(&host.signed(1)).err(), want);
+    for (nonce, (millis, want)) in (1..).zip([
+        (60_000, None),
+        (60_001, Some(Reason::ResolutionStale)),
+        (60_790, Some(Reason::ResolutionStale)),
+        (61_000, Some(Reason::ResolutionStale)),
+    ]) {
+        host.clock.set_millis(NOW * 1000 + millis);
+        assert_eq!(host.check(&host.signed(nonce)).err(), want, "{millis}");
     }
+}
+
+#[test]
+fn a_record_is_used_for_300_seconds_at_most() {
+    let host = Host::with(KeyType::Ed25519, |settings| {
+        settings.max_resolution_age = Duration::from_secs(300);
+    });
+    for (nonce, (millis, want)) in (1..).zip([
+        (300_000, None),
+        (300_001, Some(Reason::ResolutionStale)),
+        (300_999, Some(Reason::ResolutionStale)),
+    ]) {
+        host.clock.set_millis(NOW * 1000 + millis);
+        let params = SignatureParams {
+            created: Some(NOW + 300),
+            ..params(nonce)
+        };
+        let refused = host.check(&host.signed_with(&params)).err();
+        assert_eq!(refused, want, "{millis}");
+    }
+}
+
+#[test]
+fn the_age_of_a_record_has_fractions_of_a_second() {
+    let host = Host::with(KeyType::Ed25519, |settings| {
+        settings.max_resolution_age = Duration::from_millis(1_500);
+    });
+    for (nonce, (millis, want)) in
+        (1..).zip([(1_500, None), (1_501, Some(Reason::ResolutionStale))])
+    {
+        host.clock.set_millis(NOW * 1000 + millis);
+        assert_eq!(host.check(&host.signed(nonce)).err(), want, "{millis}");
+    }
+}
+
+#[test]
+fn a_response_is_of_the_responder() {
+    let host = Host::new(KeyType::Ed25519);
+    let asked = host.signed(1);
+    let answer = host.answered(&asked, &params(1));
+    let (none, other) = (Expect::default(), Did::parse(OTHER).unwrap());
+    let check = |responder: &Did, expect: &Expect| {
+        let verifier = &host.verifier;
+        reason(verifier.verify_response(&answer, BODY, &asked, responder, expect)).err()
+    };
+    assert_eq!(check(&responder(), &none), None);
+    let reads = host.registry.reads.load(Ordering::SeqCst);
+    assert_eq!(check(&other, &none), Some(Reason::PeerMismatch));
+    // `expect` cannot name another agent.
+    let expect = Expect::from_signer(responder());
+    assert_eq!(check(&other, &expect), Some(Reason::PeerMismatch));
+    let expect = Expect::from_signer(other);
+    assert_eq!(check(&responder(), &expect), Some(Reason::PeerMismatch));
+    assert_eq!(host.registry.reads.load(Ordering::SeqCst), reads);
+}
+
+/// The error of the registry is for the local log only.
+#[test]
+fn the_error_of_the_resolver_is_in_the_detail() {
+    let host = Host::new(KeyType::Ed25519);
+    host.registry.records.lock().unwrap().clear();
+    let refused = host
+        .verifier
+        .verify_request(&host.signed(1), BODY, &Expect::default())
+        .unwrap_err();
+    assert_eq!(refused.reason(), Reason::Resolution);
+    let detail = "the resolver gave no record: unknown DID";
+    assert_eq!(refused.detail(), detail);
+    assert_eq!(refused.to_string(), "authentication failed");
+    assert!(std::error::Error::source(&refused).is_none());
+    let error = Error::from(refused);
+    assert_eq!(error.to_string(), "authentication failed");
+    assert!(std::error::Error::source(&error).is_none());
 }
 
 #[test]
@@ -315,7 +393,7 @@ fn a_caller_names_the_signer_it_expects() {
         let answer = host.answered(&asked, &params(nonce));
         let verified = host
             .verifier
-            .verify_response(&answer, BODY, &asked, &expect);
+            .verify_response(&answer, BODY, &asked, &responder(), &expect);
         assert_eq!(reason(verified).err(), want, "{expect:?}");
     }
 }
@@ -465,15 +543,15 @@ fn a_body_matches_its_digest() {
         let refused = host.check_with(&request(), body, &expect);
         assert_eq!(refused.unwrap_err(), want);
         let unsigned = response();
-        let refused = host
-            .verifier
-            .verify_response(&unsigned, body, &signed, &expect);
+        let refused =
+            host.verifier
+                .verify_response(&unsigned, body, &signed, &responder(), &expect);
         assert_eq!(reason(refused).unwrap_err(), want);
     }
     for (body, want) in [(&b"{}"[..], Reason::Digest), (&large, Reason::TooLarge)] {
         let refused = host
             .verifier
-            .verify_response(&answer, body, &signed, &expect);
+            .verify_response(&answer, body, &signed, &responder(), &expect);
         assert_eq!(reason(refused).unwrap_err(), want);
     }
 }

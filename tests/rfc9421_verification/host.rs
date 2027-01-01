@@ -142,7 +142,7 @@ impl Host {
         let expect = Expect::default();
         reason(
             self.verifier
-                .verify_response(response, BODY, asked, &expect),
+                .verify_response(response, BODY, asked, &responder(), &expect),
         )
     }
 }
@@ -181,6 +181,11 @@ pub fn record(key: &KeyPair) -> ResolvedRecord {
 }
 
 // ----- messages -----
+
+/// Who answers.
+pub fn responder() -> Did {
+    Did::parse(SIGNER).unwrap()
+}
 
 pub fn request() -> Asked {
     Request::builder()

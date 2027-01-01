@@ -115,7 +115,8 @@ pub unsafe extern "C" fn sage_keypair_get_type(keypair: *const SageKeyPair) -> S
 /// - `keypair` is a valid pointer
 /// - `out_private_key` is a valid pointer with sufficient space (32 bytes)
 /// - `private_key_len` is a valid pointer
-/// - `out_public_key` is a valid pointer with sufficient space (32-33 bytes)
+/// - `out_public_key` is a valid pointer with sufficient space (32 bytes for
+///   Ed25519, 65 bytes for secp256k1 and P-256)
 /// - `public_key_len` is a valid pointer
 #[no_mangle]
 pub unsafe extern "C" fn sage_keypair_export(

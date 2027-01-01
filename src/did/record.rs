@@ -23,8 +23,8 @@ const MAX_ENDPOINT: usize = 2 * 1024;
 const MAX_KEYS: usize = 32;
 /// Longest `capabilities`, in bytes of JSON.
 const MAX_CAPABILITIES: usize = 16 * 1024;
-/// Longest time that a record may be relied on after it was read, in seconds.
-pub(crate) const MAX_RESOLUTION_AGE: u64 = 300;
+/// Longest time that a record may be relied on after it was read.
+pub(crate) const MAX_RESOLUTION_AGE: Duration = Duration::from_secs(300);
 
 /// A registry record (`AgentMetadataV4`) as the registry returned it. Nothing
 /// in it is verified.
@@ -105,8 +105,8 @@ fn lower_hex<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<
 pub struct ResolvedRecord {
     /// The record.
     pub record: Record,
-    /// When the registry was read, in Unix seconds. A cache keeps the time of
-    /// the read. It must come from the clock of the verifier.
+    /// When the registry was read, in Unix seconds, rounded down. A cache keeps
+    /// the time of the read. It must come from the clock of the verifier.
     pub read_at: i64,
 }
 
@@ -117,10 +117,9 @@ pub struct ResolvedRecord {
 /// unknown DID and when the registry cannot be read, never an older record
 /// instead. It limits the time of a read itself.
 ///
-/// It also writes its errors to the log of the host. The text of an error goes
-/// no further: the message is refused with [`Reason::Resolution`] and the
-/// detail `the resolver gave no record`, which does not tell an unknown DID
-/// from a registry that is down.
+/// With an error the message is refused with [`Reason::Resolution`]. The text of
+/// the error is then part of [`Rejection::detail`], which is for the local log
+/// and tells an unknown DID from a registry that is down. The peer sees neither.
 pub trait RecordResolver: Send + Sync {
     /// Read the record of `did`.
     fn resolve(&self, did: &Did) -> Result<ResolvedRecord>;
@@ -152,12 +151,12 @@ impl Agent {
 }
 
 /// Decide what the record that was resolved for `wanted` can be used for.
-/// `read_at` is when the registry was read and `now` the current time, both in
-/// Unix seconds.
+/// `read_at` is when the registry was read, in Unix seconds, and `now` the
+/// current time since the Unix epoch, as a [`Clock`] gives it.
 ///
 /// It refuses, in this order: a record of another DID, an inactive agent, a
 /// record over the size limits, a record that was read more than 300 seconds
-/// ago or in the future, and a record without a signing key.
+/// ago (fractions count) or in the future, and a record without a signing key.
 ///
 /// The signing key is the first secp256k1 entry with a valid proof of
 /// possession, else the first such Ed25519 entry. An entry without a valid
@@ -167,18 +166,18 @@ pub fn evaluate(
     wanted: &Did,
     record: &Record,
     read_at: i64,
-    now: i64,
+    now: Duration,
 ) -> std::result::Result<Agent, Rejection> {
     evaluate_within(wanted, record, read_at, now, MAX_RESOLUTION_AGE)
 }
 
-/// [`evaluate`] with a lower limit on the age of the record, in seconds.
+/// [`evaluate`] with a lower limit on the age of the record.
 pub(crate) fn evaluate_within(
     wanted: &Did,
     record: &Record,
     read_at: i64,
-    now: i64,
-    max_age: u64,
+    now: Duration,
+    max_age: Duration,
 ) -> std::result::Result<Agent, Rejection> {
     let did = Did::parse(&record.did)
         .ok()
@@ -188,7 +187,11 @@ pub(crate) fn evaluate_within(
         return Err(Rejection::new(Reason::Inactive, "the agent is not active"));
     }
     check_limits(record)?;
-    if read_at > now || now.abs_diff(read_at) > max_age {
+    // `None` is a record of the future, or one from before 1970.
+    let age = u64::try_from(read_at)
+        .ok()
+        .and_then(|read_at| now.checked_sub(Duration::from_secs(read_at)));
+    if age.is_none_or(|age| age > max_age) {
         return Err(Rejection::new(
             Reason::ResolutionStale,
             "the record was read too long ago or in the future",
@@ -209,11 +212,11 @@ pub(crate) fn resolve_agent(
     clock: &dyn Clock,
     max_age: Duration,
 ) -> std::result::Result<(Agent, Record), Rejection> {
-    let ResolvedRecord { record, read_at } = resolver
-        .resolve(did)
-        .map_err(|_| Rejection::new(Reason::Resolution, "the resolver gave no record"))?;
-    let now = i64::try_from(clock::read(clock)?.as_secs()).unwrap_or(i64::MAX);
-    let agent = evaluate_within(did, &record, read_at, now, max_age.as_secs())?;
+    let ResolvedRecord { record, read_at } = resolver.resolve(did).map_err(|e| {
+        let detail = format!("the resolver gave no record: {e}");
+        Rejection::new(Reason::Resolution, detail)
+    })?;
+    let agent = evaluate_within(did, &record, read_at, clock::read(clock)?, max_age)?;
     Ok((agent, record))
 }
 
@@ -275,6 +278,10 @@ mod tests {
     const DID: &str = "did:sage:ethereum:0xabc";
     const NOW: i64 = 1_788_609_600;
 
+    fn at(seconds: i64) -> Duration {
+        Duration::from_secs(seconds.try_into().unwrap())
+    }
+
     fn key(key_type: KeyType, seed: u8) -> KeyPair {
         KeyPair::from_private_key_bytes(key_type, &[seed; 32]).unwrap()
     }
@@ -309,7 +316,7 @@ mod tests {
     }
 
     fn check(record: &Record) -> std::result::Result<Agent, Reason> {
-        evaluate(&Did::parse(DID).unwrap(), record, NOW, NOW).map_err(|e| e.reason())
+        evaluate(&Did::parse(DID).unwrap(), record, NOW, at(NOW)).map_err(|e| e.reason())
     }
 
     #[test]
@@ -435,7 +442,7 @@ mod tests {
         };
         assert_eq!(check(&inactive).unwrap_err(), Reason::Inactive);
         // Also in a record that was read long ago.
-        let old = evaluate(&Did::parse(DID).unwrap(), &inactive, 0, NOW);
+        let old = evaluate(&Did::parse(DID).unwrap(), &inactive, 0, at(NOW));
         assert_eq!(old.unwrap_err().reason(), Reason::Inactive);
     }
 
@@ -484,15 +491,20 @@ mod tests {
             (NOW - 300, true),
             (NOW - 301, false),
             (NOW + 1, false),
+            (-1, false),
             (i64::MIN, false),
             (i64::MAX, false),
         ] {
-            let result = evaluate(&did, &record, read_at, NOW).map_err(|e| e.reason());
+            let result = evaluate(&did, &record, read_at, at(NOW)).map_err(|e| e.reason());
             assert_eq!(result.is_ok(), accepted, "{read_at}");
             assert!(accepted || result.unwrap_err() == Reason::ResolutionStale);
         }
-        assert!(evaluate_within(&did, &record, NOW - 60, NOW, 60).is_ok());
-        assert!(evaluate_within(&did, &record, NOW - 61, NOW, 60).is_err());
+        let nanosecond = Duration::from_nanos(1);
+        assert!(evaluate(&did, &record, NOW - 300, at(NOW) + nanosecond).is_err());
+        assert!(evaluate(&did, &record, -1, at(1)).is_err());
+        let minute = |now| evaluate_within(&did, &record, NOW - 60, now, at(60));
+        assert!(minute(at(NOW)).is_ok());
+        assert!(minute(at(NOW) + nanosecond).is_err());
     }
 
     #[test]

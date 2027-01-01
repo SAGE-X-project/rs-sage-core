@@ -144,7 +144,7 @@ pub fn evaluate(record: &Value, now: i64) -> Result<SageAgentKeys, String> {
     let did = c_string(record["did"].as_str().unwrap());
     let mut keys = unset_keys();
     with_record(record, now, |record| {
-        let result = unsafe { sage_record_evaluate(did.as_ptr(), record, now, &mut keys) };
+        let result = unsafe { sage_record_evaluate(did.as_ptr(), record, now as f64, &mut keys) };
         assert_eq!(keys.signing_key_len == 0, result != OK);
         verdict(result).map(|()| keys)
     })
@@ -153,7 +153,8 @@ pub fn evaluate(record: &Value, now: i64) -> Result<SageAgentKeys, String> {
 pub fn check_card(card: &str, record: &Value, now: i64) -> Verdict {
     let wanted = c_string(record["did"].as_str().unwrap());
     with_record(record, now, |record| {
-        verdict(unsafe { sage_card_check(card.as_ptr(), card.len(), wanted.as_ptr(), record, now) })
+        let (card, len, now) = (card.as_ptr(), card.len(), now as f64);
+        verdict(unsafe { sage_card_check(card, len, wanted.as_ptr(), record, now) })
     })
 }
 
@@ -164,7 +165,7 @@ impl Guard {
     pub fn new(now: i64) -> Self {
         let mut guard = ptr::null_mut();
         assert_eq!(
-            unsafe { sage_replay_guard_new(now, 16, 64, &mut guard) },
+            unsafe { sage_replay_guard_new(now as f64, 16, 64, &mut guard) },
             OK
         );
         Guard(Handle(guard, sage_replay_guard_free))
@@ -236,7 +237,7 @@ pub fn check_message(
     let expected = c_string(&signer);
     let check = SageHttpCheck {
         expected_did: expected.as_ptr(),
-        now,
+        now: now as f64,
         max_age: 300,
         max_skew: 60,
     };

@@ -33,11 +33,13 @@ pub struct WasmReplayGuard {
 #[wasm_bindgen]
 impl WasmReplayGuard {
     /// A guard that holds at most `perSigner` nonces of one signer and `total`
-    /// nonces, each for ten minutes after `created`. 16384 and 131072 are
-    /// usual; a request for which there is no room is refused.
+    /// nonces in all, each until 600 seconds after `created`. A request for
+    /// which there is no room is refused, so for `n` requests per second the
+    /// limit is `600 * n`: 16384 and 131072 allow about 27 per second of one
+    /// signer and 218 in all.
     ///
-    /// `now` is the present in Unix seconds. The guard knows nothing of the
-    /// time before, so it refuses requests that were created before `now` plus
+    /// `now` is the present in Unix seconds with their fraction
+    /// (`Date.now() / 1000`). The guard knows nothing of the time before, so it refuses requests that were created before `now` plus
     /// `maxSkew`.
     #[wasm_bindgen(constructor)]
     pub fn new(now: f64, per_signer: f64, total: f64) -> WasmResult<WasmReplayGuard> {
@@ -46,7 +48,7 @@ impl WasmReplayGuard {
                 .map_err(|_| WasmError::new(format!("{what} is too large")))
         };
         let (per_signer, total) = (limit(per_signer, "perSigner")?, limit(total, "total")?);
-        let inner = Guard::new(seconds(now, "now")?, per_signer, total)?;
+        let inner = Guard::new(now, per_signer, total)?;
         Ok(WasmReplayGuard { inner })
     }
 }
@@ -60,8 +62,8 @@ pub struct WasmHttpCheck {
 #[wasm_bindgen]
 impl WasmHttpCheck {
     /// `expectedDid` is the signer; a server that does not know it yet asks
-    /// `claimedSigner`. `now` is the present in Unix seconds, `maxAge` the
-    /// largest age of a signature (1 to 300 seconds, 300 is usual) and `maxSkew`
+    /// `claimedSigner`. `now` is the present in Unix seconds with their fraction
+    /// (`Date.now() / 1000`), `maxAge` the largest age of a signature (1 to 300 seconds, 300 is usual) and `maxSkew`
     /// how far `created` may be in the future (0 to 300 seconds, 60 is usual).
     #[wasm_bindgen(constructor)]
     pub fn new(
@@ -72,7 +74,7 @@ impl WasmHttpCheck {
     ) -> WasmResult<WasmHttpCheck> {
         let inner = Expected::new(
             expected_did,
-            seconds(now, "now")?,
+            now,
             whole(max_age, "maxAge")?,
             whole(max_skew, "maxSkew")?,
         )?;
@@ -98,7 +100,8 @@ impl WasmRecord {
     /// `signature` in hex, the boolean `verified` and `created_at`. Hex is in
     /// lower case.
     ///
-    /// `readAt` is when the registry was read, in Unix seconds, and `maxAge`
+    /// `readAt` is when the registry was read, in Unix seconds rounded down, and
+    /// `maxAge`
     /// how many seconds the record may be used for after that (1 to 300, 60 is
     /// usual).
     #[wasm_bindgen(constructor)]
@@ -148,6 +151,9 @@ impl WasmAgent {
 
 /// The DID that the signature in the headers names, in canonical form. Nothing
 /// is verified: read the record of this DID, then check the message with it.
+///
+/// Use it for requests. A client knows who answers its request and expects that
+/// DID in `checkResponse`, not the one that the response names.
 #[wasm_bindgen(js_name = claimedSigner)]
 pub fn claimed_signer(headers_json: &str) -> WasmResult<String> {
     let headers = http::header_map(&headers_from_json(headers_json)?)?;
@@ -226,7 +232,7 @@ pub fn check_response_with_known_key(
 /// a signing key.
 #[wasm_bindgen(js_name = evaluateRecord)]
 pub fn evaluate_record(did: &str, record: &WasmRecord, now: f64) -> WasmResult<WasmAgent> {
-    let now = At::new(seconds(now, "now")?)?;
+    let now = At::new(now)?;
     let inner = record.inner.evaluate(&Did::parse(did)?, now)?;
     Ok(WasmAgent { inner })
 }
@@ -245,7 +251,7 @@ pub fn verify_agent_card(
     record: &WasmRecord,
     now: f64,
 ) -> WasmResult<WasmAgent> {
-    let now = At::new(seconds(now, "now")?)?;
+    let now = At::new(now)?;
     let wanted = Did::parse(wanted_did)?;
     let card = bindings::check_card(card.as_bytes(), &wanted, record.inner.clone(), now)?;
     Ok(WasmAgent {
@@ -294,17 +300,17 @@ mod tests {
     fn a_missing_number_is_a_fault_of_the_host() {
         for value in [MISSING, -1.0, 0.5, f64::INFINITY, 1e16] {
             assert!(whole(value, "x").is_err(), "{value}");
-            assert!(WasmReplayGuard::new(value, 1.0, 1.0).is_err(), "{value}");
             assert!(WasmReplayGuard::new(NOW, value, 1.0).is_err(), "{value}");
             assert!(WasmReplayGuard::new(NOW, 1.0, value).is_err(), "{value}");
-            assert!(WasmHttpCheck::new(DID, value, 1.0, 1.0).is_err(), "{value}");
             assert!(WasmHttpCheck::new(DID, NOW, value, 1.0).is_err(), "{value}");
             assert!(WasmHttpCheck::new(DID, NOW, 1.0, value).is_err(), "{value}");
             assert!(WasmHttpResponse::new(value, "[]", b"").is_err(), "{value}");
         }
         assert_eq!(whole(0.0, "x").unwrap(), 0);
-        assert!(WasmReplayGuard::new(0.0, 1.0, 1.0).is_err());
-        assert!(WasmHttpCheck::new(DID, 0.0, 1.0, 1.0).is_err());
+        for now in [MISSING, -1.0, 0.0, f64::INFINITY] {
+            assert!(WasmReplayGuard::new(now, 1.0, 1.0).is_err(), "{now}");
+            assert!(WasmHttpCheck::new(DID, now, 1.0, 1.0).is_err(), "{now}");
+        }
         assert!(WasmHttpCheck::new("key-1", NOW, 1.0, 1.0).is_err());
         assert!(WasmHttpCheck::new(DID, NOW, 300.0, 60.0).is_ok());
     }
@@ -317,7 +323,7 @@ mod tests {
             record: serde_json::from_value::<Record>(json.clone()).unwrap(),
             read_at: NOW as i64,
         };
-        let clock = At::new(NOW as i64).unwrap();
+        let clock = At::new(NOW).unwrap();
         let card = sign_card(&resolved, &key.inner, &clock).unwrap();
         let (record, old) = (given(&json, NOW), given(&json, NOW - 61.0));
         let agent = verify_agent_card(&card, DID, &record, NOW).unwrap();
@@ -328,6 +334,7 @@ mod tests {
             (OTHER, &record, NOW, "peer_mismatch"),
             (DID, &old, NOW, "resolution_stale"),
             (DID, &record, NOW - 1.0, "resolution_stale"),
+            (DID, &record, NOW + 60.001, "resolution_stale"),
             ("key-1", &record, NOW, "fault of the host"),
             (DID, &record, MISSING, "fault of the host"),
         ] {

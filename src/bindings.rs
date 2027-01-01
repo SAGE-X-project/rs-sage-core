@@ -28,16 +28,14 @@ fn invalid(detail: &str) -> Error {
 pub(crate) struct At(Duration);
 
 impl At {
-    /// From Unix seconds. 0 means that the host did not set the time.
-    pub fn new(now: i64) -> Result<Self> {
-        match u64::try_from(now) {
-            Ok(seconds) if seconds > 0 => Ok(At(Duration::from_secs(seconds))),
-            _ => Err(invalid("the time is missing")),
-        }
-    }
-
-    fn seconds(self) -> i64 {
-        i64::try_from(self.0.as_secs()).unwrap_or(i64::MAX)
+    /// From Unix seconds with their fraction. 0 means that the host did not set
+    /// the time.
+    pub fn new(now: f64) -> Result<Self> {
+        Duration::try_from_secs_f64(now)
+            .ok()
+            .filter(|now| !now.is_zero())
+            .map(At)
+            .ok_or_else(|| invalid("now is missing or not a time"))
     }
 }
 
@@ -63,7 +61,7 @@ impl GivenRecord {
         if read_at <= 0 {
             return Err(invalid("the time when the record was read is missing"));
         }
-        if !(1..=MAX_RESOLUTION_AGE).contains(&max_age) {
+        if !(1..=MAX_RESOLUTION_AGE.as_secs()).contains(&max_age) {
             return Err(invalid("a record is used for 1 to 300 seconds"));
         }
         Ok(GivenRecord {
@@ -75,7 +73,7 @@ impl GivenRecord {
     /// What the record can be used for at `now`.
     pub fn evaluate(&self, did: &Did, now: At) -> std::result::Result<Agent, Rejection> {
         let ResolvedRecord { record, read_at } = &self.resolved;
-        evaluate_within(did, record, *read_at, now.seconds(), self.max_age.as_secs())
+        evaluate_within(did, record, *read_at, now.0, self.max_age)
     }
 }
 
@@ -96,7 +94,7 @@ pub(crate) struct Expected {
 
 impl Expected {
     /// The time in Unix seconds and the limits in seconds.
-    pub fn new(signer: &str, now: i64, max_age: u64, max_skew: u64) -> Result<Self> {
+    pub fn new(signer: &str, now: f64, max_age: u64, max_skew: u64) -> Result<Self> {
         Ok(Expected {
             signer: Did::parse(signer)?,
             now: At::new(now)?,
@@ -148,7 +146,7 @@ pub(crate) struct Guard(Arc<MemoryReplayGuard>);
 
 impl Guard {
     /// A guard that starts at `now`.
-    pub fn new(now: i64, per_signer: usize, total: usize) -> Result<Self> {
+    pub fn new(now: f64, per_signer: usize, total: usize) -> Result<Self> {
         let clock = Arc::new(At::new(now)?);
         MemoryReplayGuard::with_limits(clock, per_signer, total).map(|guard| Guard(Arc::new(guard)))
     }
@@ -194,7 +192,7 @@ pub(crate) fn check_response(
     let (body, signer) = (response.body(), &expected.signer);
     let expect = Expect::from_signer(signer.clone());
     match key {
-        KeySource::Record(_) => verifier.verify_response(response, body, request, &expect),
+        KeySource::Record(_) => verifier.verify_response(response, body, request, signer, &expect),
         KeySource::Known(key) => {
             verifier.verify_response_with_known_key(response, body, request, &expect, signer, key)
         }
@@ -367,10 +365,9 @@ mod tests {
 
     #[test]
     fn the_host_gives_every_time_and_limit() {
-        for now in [0, -1, i64::MIN] {
-            assert!(is_fault_of_the_host(At::new(now)));
-            let given = GivenRecord::parse(record().to_string().as_bytes(), now, 60);
-            assert!(is_fault_of_the_host(given));
+        for read_at in [0, -1, i64::MIN] {
+            let given = GivenRecord::parse(record().to_string().as_bytes(), read_at, 60);
+            assert!(is_fault_of_the_host(given), "{read_at}");
         }
         for (max_age, fault) in [(0, true), (1, false), (300, false), (301, true)] {
             let given = GivenRecord::parse(record().to_string().as_bytes(), 1, max_age);
@@ -383,15 +380,26 @@ mod tests {
         let given = parse(&record().to_string()).unwrap();
         let did = Did::parse(DID).unwrap();
         for (now, want) in [
-            (999, Reason::ResolutionStale),
+            (999.9, Reason::ResolutionStale),
             // The record has no signing key, which is checked afterwards.
-            (1000, Reason::KeyNotEligible),
-            (1060, Reason::KeyNotEligible),
-            (1061, Reason::ResolutionStale),
+            (1000.0, Reason::KeyNotEligible),
+            (1060.0, Reason::KeyNotEligible),
+            (1060.001, Reason::ResolutionStale),
         ] {
             let refused = given.evaluate(&did, At::new(now).unwrap()).unwrap_err();
             assert_eq!(refused.reason(), want, "{now}");
         }
+    }
+
+    #[test]
+    fn the_time_is_a_positive_number_of_seconds() {
+        for now in [f64::NAN, f64::INFINITY, -1.0, -0.5, 0.0, 1e-12, 1e300] {
+            assert!(is_fault_of_the_host(At::new(now)), "{now}");
+        }
+        assert_eq!(
+            At::new(1000.25).unwrap().0,
+            Duration::from_millis(1_000_250)
+        );
     }
 
     #[test]

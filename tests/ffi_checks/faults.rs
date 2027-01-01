@@ -69,7 +69,7 @@ impl Call {
         let json = record_of(DID, &key).to_string();
         let mut guard = ptr::null_mut();
         assert_eq!(
-            unsafe { sage_replay_guard_new(now - 3600, 16, 64, &mut guard) },
+            unsafe { sage_replay_guard_new((now - 3600) as f64, 16, 64, &mut guard) },
             0
         );
         Call {
@@ -91,7 +91,7 @@ impl Call {
             },
             check: SageHttpCheck {
                 expected_did: strings[2].as_ptr(),
-                now,
+                now: now as f64,
                 max_age: 300,
                 max_skew: 60,
             },
@@ -137,11 +137,12 @@ impl Drop for Call {
 type Change = (&'static str, fn(&mut Call));
 
 /// Faults in the arguments that every check has.
-const SHARED: [Change; 9] = [
+const SHARED: [Change; 10] = [
     ("no DID", |c| c.check.expected_did = ptr::null()),
     ("not a DID", |c| c.check.expected_did = c"key-1".as_ptr()),
-    ("no time", |c| c.check.now = 0),
-    ("time before 1970", |c| c.check.now = -1),
+    ("no time", |c| c.check.now = 0.0),
+    ("time before 1970", |c| c.check.now = -1.0),
+    ("not a time", |c| c.check.now = f64::NAN),
     ("no JSON", |c| c.record.json = ptr::null()),
     ("empty JSON", |c| c.record.json_len = 0),
     ("no time of the read", |c| c.record.read_at = 0),
@@ -244,18 +245,24 @@ fn a_null_argument_is_a_fault_of_the_host() {
 
 #[test]
 fn what_a_peer_can_cause_is_refused_with_a_reason_for_the_log() {
-    let cases: [Change; 12] = [
+    let cases: [Change; 14] = [
         ("peer_mismatch", |c| {
             c.check.expected_did = c"did:sage:ethereum:0xb0b".as_ptr()
         }),
         ("resolution_stale", |c| c.record.read_at -= 61),
         ("resolution_stale", |c| c.record.read_at += 1),
+        ("resolution_stale", |c| c.check.now += 60.001),
         ("stale", |c| {
-            c.check.now += 301;
-            c.record.read_at += 301;
+            c.check.now += 300.0;
+            c.record.read_at += 300;
+            c.check.max_age = 299;
+        }),
+        ("stale", |c| {
+            c.check.now += 300.5;
+            c.record.read_at += 300;
         }),
         ("future", |c| {
-            c.check.now -= 61;
+            c.check.now -= 61.0;
             c.record.read_at -= 61;
         }),
         ("malformed", |c| c.request.method = c"PO ST".as_ptr()),
@@ -312,7 +319,7 @@ fn a_card_is_that_of_the_wanted_agent() {
     let mut call = Call::new("");
     let resolved = ResolvedRecord {
         record: serde_json::from_value(json.clone()).unwrap(),
-        read_at: call.check.now,
+        read_at: call.record.read_at,
     };
     let card = sign_card(&resolved, &key, &SystemClock).unwrap();
     let json = json.to_string();
@@ -326,8 +333,8 @@ fn a_card_is_that_of_the_wanted_agent() {
     assert_eq!(check(&call.record, &did, now), Ok(()));
     let refused = check(&call.record, c"did:sage:ethereum:0xb0b", now);
     assert_eq!(refused, Err("peer_mismatch".into()));
-    assert_eq!(check(&call.record, &did, now + 60), Ok(()));
-    for other in [now - 1, now + 61] {
+    assert_eq!(check(&call.record, &did, now + 60.0), Ok(()));
+    for other in [now - 1.0, now + 60.5] {
         let refused = check(&call.record, &did, other);
         assert_eq!(refused, Err("resolution_stale".into()));
     }
@@ -335,14 +342,21 @@ fn a_card_is_that_of_the_wanted_agent() {
 
 #[test]
 fn a_replay_guard_needs_a_time_and_limits() {
-    for (now, per_signer, total) in [(0, 1, 1), (-1, 1, 1), (1, 0, 1), (1, 1, 0), (1, 2, 1)] {
+    for (now, per_signer, total) in [
+        (0.0, 1, 1),
+        (-1.0, 1, 1),
+        (f64::NAN, 1, 1),
+        (1.0, 0, 1),
+        (1.0, 1, 0),
+        (1.0, 2, 1),
+    ] {
         let mut guard = ptr::dangling_mut();
         let result = unsafe { sage_replay_guard_new(now, per_signer, total, &mut guard) };
         assert_eq!(result, INVALID);
         assert!(guard.is_null());
     }
     assert_eq!(
-        unsafe { sage_replay_guard_new(1, 1, 1, ptr::null_mut()) },
+        unsafe { sage_replay_guard_new(1.0, 1, 1, ptr::null_mut()) },
         INVALID
     );
 }
