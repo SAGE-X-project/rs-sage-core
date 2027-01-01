@@ -144,6 +144,34 @@ mod tests {
     }
 
     #[test]
+    fn a_digest_is_verified_with_the_whole_key() {
+        let key = signing_key_from_bytes(&[7; 32]).unwrap();
+        let digest = [9; 32];
+        let (signature, recovery_id) = key.sign_prehash_recoverable(&digest);
+        let mut bytes = [0; 65];
+        bytes[..64].copy_from_slice(&signature.to_bytes());
+        bytes[64] = recovery_id.to_byte();
+
+        let sec1 = |key: &SigningKey| -> [u8; 65] {
+            let point = key.verifying_key().to_sec1_point(false);
+            point.as_bytes().try_into().unwrap()
+        };
+        let (own, negated) = (sec1(&key), sec1(&negate(&key)));
+        // The two keys differ in Y only.
+        assert_eq!(own[..33], negated[..33]);
+        assert_ne!(own[33..], negated[33..]);
+        assert!(verify_digest(&own, &digest, &bytes).is_ok());
+        assert!(verify_digest(&negated, &digest, &bytes).is_err());
+        bytes[64] ^= 1;
+        assert!(verify_digest(&own, &digest, &bytes).is_err());
+        assert!(verify_digest(&negated, &digest, &bytes).is_err());
+    }
+
+    fn negate(key: &SigningKey) -> SigningKey {
+        SigningKey::from(-*key.as_nonzero_scalar())
+    }
+
+    #[test]
     fn test_sign_and_verify() {
         use k256::ecdsa::signature::Verifier;
 

@@ -14,6 +14,7 @@ use hex;
 use k256::elliptic_curve::{sec1::ToSec1Point, Generate};
 use rand::TryRng;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// Key types supported by SAGE
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,8 +154,8 @@ fn uncompressed_65(bytes: &[u8]) -> [u8; 65] {
     out
 }
 
-/// Private key abstraction
-#[derive(Debug, Clone)]
+/// Private key abstraction. The `Debug` text has the type of the key only.
+#[derive(Clone)]
 pub enum PrivateKey {
     /// Ed25519 seed (32 bytes)
     Ed25519([u8; 32]),
@@ -162,6 +163,12 @@ pub enum PrivateKey {
     Secp256k1([u8; 32]),
     /// P-256 scalar (32 bytes)
     P256([u8; 32]),
+}
+
+impl fmt::Debug for PrivateKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PrivateKey::{:?}(..)", self.key_type())
+    }
 }
 
 impl PrivateKey {
@@ -395,6 +402,23 @@ mod tests {
     fn test_key_type_equality() {
         assert_eq!(KeyType::Ed25519, KeyType::Ed25519);
         assert_ne!(KeyType::Ed25519, KeyType::Secp256k1);
+    }
+
+    #[test]
+    fn debug_text_has_no_bytes_of_a_private_key() {
+        for key_type in [KeyType::Ed25519, KeyType::Secp256k1, KeyType::P256] {
+            let pair = KeyPair::from_private_key_bytes(key_type, &[0xab; 32]).unwrap();
+            let own = format!("{:?}", pair.private_key());
+            assert_eq!(own, format!("PrivateKey::{key_type:?}(..)"));
+            for text in [own, format!("{pair:?}"), format!("{pair:#?}")] {
+                assert!(!text.contains("171"), "{text}");
+                assert!(!text.to_lowercase().contains("ab, "), "{text}");
+            }
+            let text = format!("{pair:?}");
+            let (public, id) = (pair.public_key(), pair.key_id());
+            assert!(text.contains(&format!("{public:?}")), "{text}");
+            assert!(text.contains(id), "{text}");
+        }
     }
 
     // ===== KeyPair Generation Tests =====
