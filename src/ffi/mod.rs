@@ -7,6 +7,7 @@ use std::ffi::{CStr, CString};
 use std::ptr;
 use std::slice;
 
+pub mod check;
 pub mod formats;
 pub mod http;
 pub mod keypair;
@@ -14,6 +15,7 @@ pub mod signature;
 pub mod spec;
 pub mod utils;
 
+pub use check::*;
 pub use formats::*;
 pub use http::*;
 pub use keypair::*;
@@ -143,15 +145,14 @@ thread_local! {
     static LAST_ERROR: RefCell<Option<CString>> = const { RefCell::new(None) };
 }
 
-/// Set the thread-local error message
-/// Record the message of `err` for `sage_last_error` and return its code.
+/// Record the message of `err` for `sage_last_error` and return its code. Of a
+/// refusal it is the reason and the detail, for the local log.
 pub(crate) fn fail(err: Error) -> SageResult {
-    let message = format!("{err}");
-    let code: SageErrorCode = SageErrorCode::from(err);
-    LAST_ERROR.with(|last| {
-        *last.borrow_mut() = CString::new(message).ok();
-    });
-    code.into()
+    let message = match &err {
+        Error::Rejected(refused) => format!("{}: {}", refused.reason(), refused.detail()),
+        err => err.to_string(),
+    };
+    fail_with(err.into(), &message)
 }
 
 /// Record a message for `sage_last_error` and return `code`.
@@ -169,7 +170,8 @@ fn clear_last_error() {
     });
 }
 
-/// Get the last error message (thread-local)
+/// The message of the last error of this thread, for the local log, or NULL.
+/// It is valid until the next call of this library by the thread.
 #[no_mangle]
 pub extern "C" fn sage_last_error() -> *const c_char {
     LAST_ERROR.with(|last| {

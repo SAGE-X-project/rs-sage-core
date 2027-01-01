@@ -7,6 +7,8 @@
 //! are owned by the library and freed with `sage_http_headers_free`.
 
 use super::*;
+use crate::bindings;
+use crate::error::Result;
 use crate::rfc9421::HttpSigner;
 use ::http::{Request, Response};
 use std::ffi::CStr;
@@ -57,7 +59,7 @@ pub struct SageHttpHeader {
     pub value: *const c_char,
 }
 
-unsafe fn c_str<'a>(p: *const c_char) -> Option<&'a str> {
+pub(super) unsafe fn c_str<'a>(p: *const c_char) -> Option<&'a str> {
     if p.is_null() {
         None
     } else {
@@ -65,80 +67,80 @@ unsafe fn c_str<'a>(p: *const c_char) -> Option<&'a str> {
     }
 }
 
-unsafe fn headers_of(
+fn invalid(detail: &str) -> Error {
+    Error::InvalidInput(detail.into())
+}
+
+unsafe fn bytes_of<'a>(p: *const c_char, what: &str) -> Result<&'a [u8]> {
+    if p.is_null() {
+        Err(invalid(&format!("{what} is NULL")))
+    } else {
+        Ok(CStr::from_ptr(p).to_bytes())
+    }
+}
+
+pub(super) unsafe fn header_lines<'a>(
     ptr: *const SageHttpHeader,
     count: size_t,
-) -> Result<Vec<(String, String)>, SageResult> {
+) -> Result<Vec<(&'a [u8], &'a [u8])>> {
     if count == 0 {
         return Ok(Vec::new());
     }
     if ptr.is_null() {
-        return Err(fail_with(SageErrorCode::InvalidInput, "headers is NULL"));
+        return Err(invalid("headers is NULL"));
     }
-    let mut out = Vec::with_capacity(count);
-    for h in slice::from_raw_parts(ptr, count) {
-        let (Some(n), Some(v)) = (c_str(h.name), c_str(h.value)) else {
-            return Err(fail_with(
-                SageErrorCode::InvalidInput,
-                "invalid header string",
-            ));
-        };
-        out.push((n.to_string(), v.to_string()));
-    }
-    Ok(out)
+    slice::from_raw_parts(ptr, count)
+        .iter()
+        .map(|header| {
+            Ok((
+                bytes_of(header.name, "a header name")?,
+                bytes_of(header.value, "a header value")?,
+            ))
+        })
+        .collect()
 }
 
-unsafe fn body_of(ptr: *const c_uchar, len: size_t) -> Result<Vec<u8>, SageResult> {
+pub(super) unsafe fn body_of<'a>(ptr: *const c_uchar, len: size_t) -> Result<&'a [u8]> {
     if len == 0 {
-        Ok(Vec::new())
+        Ok(&[])
     } else if ptr.is_null() {
-        Err(fail_with(SageErrorCode::InvalidInput, "body is NULL"))
+        Err(invalid("the body is NULL"))
     } else {
-        Ok(slice::from_raw_parts(ptr, len).to_vec())
+        Ok(slice::from_raw_parts(ptr, len))
     }
 }
 
-unsafe fn build_request(r: &SageHttpRequest) -> Result<Request<Vec<u8>>, SageResult> {
-    let (Some(method), Some(uri)) = (c_str(r.method), c_str(r.uri)) else {
-        return Err(fail_with(SageErrorCode::InvalidInput, "method/uri missing"));
-    };
-    let mut b = Request::builder().method(method).uri(uri);
-    for (n, v) in headers_of(r.headers, r.headers_count)? {
-        b = b.header(n, v);
-    }
-    b.body(body_of(r.body, r.body_len)?).map_err(|e| {
-        fail_with(
-            SageErrorCode::InvalidInput,
-            &format!("invalid request: {e}"),
-        )
-    })
+/// A request that is not one of HTTP is a refusal; NULL is a fault of the
+/// caller.
+pub(super) unsafe fn request_of(r: &SageHttpRequest) -> Result<Request<&[u8]>> {
+    let (method, uri) = (bytes_of(r.method, "method")?, bytes_of(r.uri, "uri")?);
+    let headers = bindings::header_map(header_lines(r.headers, r.headers_count)?)?;
+    let body = body_of(r.body, r.body_len)?;
+    Ok(bindings::request(method, uri, headers, body)?)
 }
 
-unsafe fn build_response(r: &SageHttpResponse) -> Result<Response<Vec<u8>>, SageResult> {
-    let status = u16::try_from(r.status)
-        .map_err(|_| fail_with(SageErrorCode::InvalidInput, "status is out of range"))?;
-    let mut b = Response::builder().status(status);
-    for (n, v) in headers_of(r.headers, r.headers_count)? {
-        b = b.header(n, v);
+/// See [`request_of`].
+pub(super) unsafe fn response_of(r: &SageHttpResponse) -> Result<Response<&[u8]>> {
+    let headers = bindings::header_map(header_lines(r.headers, r.headers_count)?)?;
+    let body = body_of(r.body, r.body_len)?;
+    Ok(bindings::response(r.status.into(), headers, body)?)
+}
+
+/// What a signer cannot sign is a fault of the caller.
+fn unsigned(e: Error) -> SageResult {
+    match e {
+        Error::Rejected(refused) => fail(invalid(refused.detail())),
+        e => fail(e),
     }
-    b.body(body_of(r.body, r.body_len)?).map_err(|e| {
-        fail_with(
-            SageErrorCode::InvalidInput,
-            &format!("invalid response: {e}"),
-        )
-    })
 }
 
 /// Write the headers added by signing into caller-provided entries.
 unsafe fn emit_headers(
-    original: &[(String, String)],
+    had_digest: bool,
     signed: &::http::HeaderMap,
     out: *mut SageHttpHeader,
     out_count: *mut size_t,
 ) -> SageResult {
-    let had_digest = original
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case("content-digest"));
     let mut names: Vec<&str> = Vec::new();
     if !had_digest && signed.contains_key("content-digest") {
         names.push("content-digest");
@@ -240,24 +242,15 @@ pub unsafe extern "C" fn sage_http_signer_sign_request(
     {
         return SageErrorCode::InvalidInput.into();
     }
-    let request = &*request;
-    let original = match headers_of(request.headers, request.headers_count) {
-        Ok(h) => h,
-        Err(code) => return code,
+    let request = match request_of(&*request) {
+        Ok(request) => request,
+        Err(e) => return unsigned(e),
     };
-    let http_request = match build_request(request) {
-        Ok(r) => r,
-        Err(code) => return code,
-    };
-    let body = http_request.body().clone();
-    let body_opt = if body.is_empty() {
-        None
-    } else {
-        Some(body.as_slice())
-    };
-    match (*signer).inner.sign_request(http_request, body_opt) {
+    let had_digest = request.headers().contains_key("content-digest");
+    let body = *request.body();
+    match (*signer).inner.sign_request(request, Some(body)) {
         Ok(signed) => emit_headers(
-            &original,
+            had_digest,
             signed.headers(),
             out_signed_headers,
             out_headers_count,
@@ -267,7 +260,8 @@ pub unsafe extern "C" fn sage_http_signer_sign_request(
 }
 
 /// Sign a response bound to the request it answers (reference responder
-/// component set). Returns the headers to add to the response.
+/// component set). Returns the headers to add to the response. `request` is the
+/// signed request as received, with its body.
 ///
 /// # Safety
 /// All pointers must be valid; `out_signed_headers` must have room for
@@ -288,24 +282,18 @@ pub unsafe extern "C" fn sage_http_signer_sign_response(
     {
         return SageErrorCode::InvalidInput.into();
     }
-    let response = &*response;
-    let original = match headers_of(response.headers, response.headers_count) {
-        Ok(h) => h,
-        Err(code) => return code,
+    let (request, response) = match (request_of(&*request), response_of(&*response)) {
+        (Ok(request), Ok(response)) => (request, response),
+        (Err(e), _) | (_, Err(e)) => return unsigned(e),
     };
-    let (req, resp) = match (build_request(&*request), build_response(response)) {
-        (Ok(r), Ok(s)) => (r, s),
-        (Err(code), _) | (_, Err(code)) => return code,
-    };
-    let body = resp.body().clone();
-    let body_opt = if body.is_empty() {
-        None
-    } else {
-        Some(body.as_slice())
-    };
-    match (*signer).inner.sign_response(resp, &req, body_opt) {
+    let had_digest = response.headers().contains_key("content-digest");
+    let body = *response.body();
+    match (*signer)
+        .inner
+        .sign_response(response, &request, Some(body))
+    {
         Ok(signed) => emit_headers(
-            &original,
+            had_digest,
             signed.headers(),
             out_signed_headers,
             out_headers_count,
@@ -343,6 +331,7 @@ mod tests {
     use crate::did::Did;
     use crate::rfc9421::{verifier_for_tests, Expect};
     use ::http::HeaderMap;
+    use std::result::Result;
 
     const DID: &str = "did:sage:ethereum:0x1111111111111111111111111111111111111111";
     const BODY: &[u8] = b"{\"amount\":1}";
@@ -491,8 +480,8 @@ mod tests {
             uri: uri.as_ptr(),
             headers: sent.views.as_ptr(),
             headers_count: sent.views.len(),
-            body: ptr::null(),
-            body_len: 0,
+            body: BODY.as_ptr(),
+            body_len: BODY.len(),
         };
         for (status, expected) in [(200, OK), (65_736, INVALID), (-1, INVALID)] {
             let view = SageHttpResponse {
@@ -523,6 +512,35 @@ mod tests {
                     )
                     .unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn a_digest_that_the_request_has_is_not_given_back() {
+        let key = KeyPair::generate(KeyType::Ed25519).unwrap();
+        let digest = crate::rfc9421::content_digest(BODY);
+        for (lines, lines_of_digest) in [(vec![], 1), (vec![("content-digest", &*digest)], 0)] {
+            let mut request = Request::post(URI).body(BODY).unwrap();
+            *request.headers_mut() = headers(&lines);
+            let added = {
+                let (method, uri) = (c"POST", CString::new(URI).unwrap());
+                let given = CHeaders::new(request.headers());
+                let view = SageHttpRequest {
+                    method: method.as_ptr(),
+                    uri: uri.as_ptr(),
+                    headers: given.views.as_ptr(),
+                    headers_count: given.views.len(),
+                    body: BODY.as_ptr(),
+                    body_len: BODY.len(),
+                };
+                let mut added = HeaderMap::new();
+                let result = sign(&key, DID, &mut added, |signer, out, count| unsafe {
+                    sage_http_signer_sign_request(signer, &view, out, count)
+                });
+                assert_eq!(result, OK);
+                added
+            };
+            assert_eq!(added.len(), 2 + lines_of_digest);
         }
     }
 

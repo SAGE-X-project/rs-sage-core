@@ -80,6 +80,14 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@v7
 
+    - name: Checkout sage-spec (test vectors)
+      uses: actions/checkout@v7
+      with:
+        repository: SAGE-X-project/sage-spec
+        # The commit of the job above.
+        ref: ea081be40c84a7ec3896e822f0c6d04b0ff3a1a2
+        path: .sage-spec
+
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@master
       with:
@@ -101,7 +109,11 @@ jobs:
       run: |
         test -f pkg/sage_crypto_core_bg.wasm
         test -f pkg/sage_crypto_core.js
-        grep -q signRequest pkg/sage_crypto_core.d.ts
+        for name in signRequest checkRequest checkResponse verifyAgentCard; do
+          grep -q "$name" pkg/sage_crypto_core.d.ts
+        done
 
     - name: Test the package in Node
-      run: node --test tests/wasm/http_signatures.test.mjs
+      env:
+        SAGE_SPEC_V1_VECTORS: .sage-spec/v1/vectors
+      run: node --test tests/wasm/http_signatures.test.mjs tests/wasm/vectors.test.mjs

@@ -4,8 +4,10 @@ Core cryptographic library for SAGE (Secure Agent Guarantee Engine) written in R
 
 > **Status.** This crate does not claim a conformance level of
 > [SAGE 0.9.0-draft.1.1](https://github.com/SAGE-X-project/sage-spec/tree/main/v1)
-> yet. The next release aims at the Verifier level (chapters 01, 02, 03, 06 and
-> 07); the Peer level (HPKE, sessions and the transport envelope) comes later.
+> yet. Its tests pass all 116 vectors of the Verifier level (chapters 01, 02,
+> 03, 06 and 07): `crypto` 18, `jcs` 15, `rfc9421` 39 and `did` 44. CI runs them
+> through the Rust API, and `rfc9421` and `did` also through C and WebAssembly.
+> The Peer level (HPKE, sessions and the transport envelope) comes later.
 > The modules whose names end in `010` are separate work on SAGE 0.10.0.
 
 ## Features
@@ -158,6 +160,49 @@ const hexString = bytesToHex(message);
 const bytes = hexToBytes("48656c6c6f");
 ```
 
+### Verifying messages and agent cards from C and WebAssembly
+
+The library reads no registry. The host reads the registry record of an agent
+and passes it as JSON, with the time of the read and the present time. Nothing
+has a default: a value that is missing or out of range is an error.
+
+| | C | WebAssembly |
+|---|---|---|
+| Who says it signed this? | `sage_http_claimed_signer` | `claimedSigner` |
+| Verify a request | `sage_http_check_request` | `checkRequest` |
+| Verify the response to a request | `sage_http_check_response` | `checkResponse` |
+| Verify an agent card | `sage_card_check` | `verifyAgentCard` |
+| The keys of an agent | `sage_record_evaluate` | `evaluateRecord` |
+
+```javascript
+import * as sage from './pkg/sage_crypto_core.js';
+
+// Once, when the process starts: it remembers the nonces, and refuses requests
+// that were created before it (plus the clock skew).
+const now = () => Math.floor(Date.now() / 1000);
+const guard = new sage.WasmReplayGuard(now(), 16384, 131072);
+
+// For every request. `url` has the origin that the server is configured with.
+// `headers` is an array of [name, value] with every line as received.
+function verify(method, url, headers, body, readRecord) {
+  const lines = JSON.stringify(headers);
+  const signer = sage.claimedSigner(lines); // not verified yet
+  const { json, readAt } = readRecord(signer);
+  sage.checkRequest(
+    guard,
+    new sage.WasmHttpRequest(method, url, lines, body),
+    new sage.WasmHttpCheck(signer, now(), 300, 60),
+    new sage.WasmRecord(json, readAt, 60),
+  );
+  return signer; // now it is
+}
+```
+
+When it throws, answer 401 and `authentication failed`, and write
+`error.reason` and `error.detail` to the local log only. In C, the same text is
+in `sage_last_error`; `examples/ffi/basic.c` shows a whole check. The members of
+the record are listed at `SageRecord` in `include/sage_crypto.h`.
+
 ## Building
 
 ### Native Library
@@ -227,6 +272,13 @@ cargo test --test edge_cases
 
 # Run HTTP signature verification tests
 cargo test --test rfc9421_verification
+
+# Run the vectors of the Verifier level, from a checkout of sage-spec
+SAGE_SPEC_V1_VECTORS=../sage-spec/v1/vectors cargo test --test verifier_level_vectors
+# ... through C
+SAGE_SPEC_V1_VECTORS=../sage-spec/v1/vectors cargo test --features ffi --test ffi_checks
+# ... through WebAssembly in Node, after wasm-pack build
+SAGE_SPEC_V1_VECTORS=../sage-spec/v1/vectors node --test tests/wasm/vectors.test.mjs
 ```
 
 ## Integration with Go

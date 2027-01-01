@@ -143,7 +143,8 @@ impl MemoryReplayGuard {
         })
     }
 
-    fn reserve_at(
+    /// [`ReplayGuard::reserve`] at a time that the caller gives.
+    pub(crate) fn reserve_at(
         &self,
         reservation: &Reservation<'_>,
         now: Duration,

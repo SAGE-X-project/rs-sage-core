@@ -10,6 +10,7 @@ use crate::clock::{self, Clock};
 use crate::crypto::{KeyType, PublicKey};
 use crate::error::Result;
 use crate::rejection::{Reason, Rejection};
+use serde::{de, Deserialize, Deserializer};
 use std::time::Duration;
 
 /// Longest `name`, in bytes.
@@ -27,7 +28,11 @@ pub(crate) const MAX_RESOLUTION_AGE: u64 = 300;
 
 /// A registry record (`AgentMetadataV4`) as the registry returned it. Nothing
 /// in it is verified.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// As JSON it has exactly the members below, and none may be missing. The
+/// byte strings are lower-case hex, and `key_type` has the name `type`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Record {
     /// The DID exactly as stored: the proofs of possession are over this text.
     /// Do not put the DID here that was asked for.
@@ -47,6 +52,7 @@ pub struct Record {
     /// Whether the agent is active.
     pub is_active: bool,
     /// The dedicated field for the KEM key; empty when it is not set.
+    #[serde(deserialize_with = "lower_hex")]
     pub public_kem_key: Vec<u8>,
     /// Creation time, in Unix seconds.
     pub created_at: i64,
@@ -55,15 +61,19 @@ pub struct Record {
 }
 
 /// One entry of [`Record::keys`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyEntry {
     /// The registry's code of the type: [`KeyEntry::SECP256K1`],
     /// [`KeyEntry::ED25519`] or [`KeyEntry::X25519`]. An entry of another type
     /// is never used.
+    #[serde(rename = "type")]
     pub key_type: u8,
     /// The public key exactly as stored.
+    #[serde(deserialize_with = "lower_hex")]
     pub key_data: Vec<u8>,
     /// The proof of possession of a signing key.
+    #[serde(deserialize_with = "lower_hex")]
     pub signature: Vec<u8>,
     /// A flag of the registry. It does not decide whether the key is used.
     pub verified: bool,
@@ -80,6 +90,14 @@ impl KeyEntry {
     pub const ED25519: u8 = 1;
     /// `key_type` of an X25519 key.
     pub const X25519: u8 = 2;
+}
+
+fn lower_hex<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error> {
+    let text = String::deserialize(deserializer)?;
+    hex::decode(&text)
+        .ok()
+        .filter(|bytes| hex::encode(bytes) == text)
+        .ok_or_else(|| de::Error::custom("not lower-case hex"))
 }
 
 /// A record, and when it was read.

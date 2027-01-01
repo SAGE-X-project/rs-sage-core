@@ -85,13 +85,24 @@ SageHttpHeader added[3]; size_t added_len = 3;
 sage_http_signer_sign_request(signer, &request, added, &added_len);
 /* add `added` (content-digest, signature-input, signature) to the request */
 sage_http_headers_free(added, added_len);
+
+// A server: `record` is the registry record of `signer_did` as JSON
+SageHttpCheck check = {signer_did, now, 300, 60};
+SageResult result = sage_http_check_request(guard, &request, &check, &record);
+/* not SAGE_SUCCESS: answer 401 and log sage_last_error() locally */
 ```
 
 ```javascript
-// JavaScript (headers are JSON strings)
+// JavaScript (headers are a JSON array of [name, value] pairs)
 const signer = new WasmHttpSigner(keyPair);
 signer.setKeyId("did:sage:ethereum:0x...");
-const added = JSON.parse(signer.signRequest("POST", url, JSON.stringify(headers), body));
+const request = new WasmHttpRequest("POST", url, JSON.stringify(headers), body);
+const added = JSON.parse(signer.signRequest(request));
+
+// A server: `recordJson` is the registry record of `signerDid`
+const record = new WasmRecord(recordJson, readAt, 60);
+const check = new WasmHttpCheck(signerDid, now, 300, 60);
+checkRequest(guard, received, check, record); // throws; log error.reason locally
 ```
 
 ```rust

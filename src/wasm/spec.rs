@@ -12,6 +12,20 @@ pub fn jcs_canonicalize(json: &str) -> WasmResult<String> {
     Ok(String::from_utf8(out).unwrap_or_default())
 }
 
+/// The canonical text of received signed JSON without its top-level member
+/// `signatureMember`, which holds the signature and must be present: the text
+/// that the signature is over.
+///
+/// It reads the JSON by the rules for signed JSON (sage-spec 02 §2): at most 64
+/// KiB, 16 levels and 256 members or elements, no numbers, and no two names
+/// that differ only in case. Agent cards have `verifyAgentCard`.
+#[wasm_bindgen(js_name = jcsCanonicalizeSigned)]
+pub fn jcs_canonicalize_signed(json: &str, signature_member: &str) -> WasmResult<String> {
+    let object = crate::jcs::SignedObject::parse(json.as_bytes())?;
+    let out = object.canonical_without(signature_member)?;
+    String::from_utf8(out).map_err(|e| WasmError::new(e.to_string()))
+}
+
 /// Parse `did:sage:<chain>:<identifier>`; returns `{"chain":…,"identifier":…}` as JSON.
 #[wasm_bindgen(js_name = parseDid)]
 pub fn parse_did(did: &str) -> WasmResult<String> {
@@ -69,7 +83,7 @@ impl WasmSession {
     pub fn new(
         session_id: &str,
         seed: &[u8],
-        role: i32,
+        role: f64,
         rekey_interval: u64,
     ) -> WasmResult<WasmSession> {
         let config = SessionConfig {
@@ -78,9 +92,11 @@ impl WasmSession {
             ..Default::default()
         };
         let inner = match role {
-            1 => SecureSession::with_role(session_id.to_string(), seed, true, config)?,
-            0 => SecureSession::with_role(session_id.to_string(), seed, false, config)?,
-            _ => SecureSession::new(session_id.to_string(), seed, config)?,
+            1.0 => SecureSession::with_role(session_id.to_string(), seed, true, config)?,
+            0.0 => SecureSession::with_role(session_id.to_string(), seed, false, config)?,
+            -1.0 => SecureSession::new(session_id.to_string(), seed, config)?,
+            // Also a missing one, which is not a number here.
+            _ => return Err(WasmError::new("role is not 1, 0 or -1")),
         };
         Ok(WasmSession { inner })
     }
@@ -159,17 +175,42 @@ mod tests {
     }
 
     #[test]
+    fn a_session_has_a_role_that_is_known() {
+        for (role, known) in [
+            (1.0, true),
+            (0.0, true),
+            (-1.0, true),
+            (2.0, false),
+            (-2.0, false),
+            (0.5, false),
+            (f64::NAN, false),
+        ] {
+            let session = WasmSession::new("sid", &[7; 32], role, 0);
+            assert_eq!(session.is_ok(), known, "{role}");
+        }
+    }
+
+    #[test]
+    fn signed_json_is_read_by_the_rules_for_signed_json() {
+        let signed = jcs_canonicalize_signed(r#"{"b":"1","proof":"x","a":"2"}"#, "proof");
+        assert_eq!(signed.unwrap(), r#"{"a":"2","b":"1"}"#);
+        for json in [r#"{"a":"1"}"#, r#"{"a":1,"proof":"x"}"#] {
+            assert!(jcs_canonicalize_signed(json, "proof").is_err(), "{json}");
+        }
+    }
+
+    #[test]
     fn session_round_trip_between_roles() {
         let seed = [7u8; 32];
         let id = session_id_from_seed(&seed, "sage/hpke+e2e v1").unwrap();
-        let client = WasmSession::new(&id, &seed, 1, 0).unwrap();
-        let server = WasmSession::new(&id, &seed, 0, 0).unwrap();
+        let client = WasmSession::new(&id, &seed, 1.0, 0).unwrap();
+        let server = WasmSession::new(&id, &seed, 0.0, 0).unwrap();
         let rec = client.encrypt(b"hi", b"aad").unwrap();
         assert_eq!(server.decrypt(&rec, b"aad").unwrap(), b"hi");
         assert!(server.decrypt(&rec, b"other").is_err());
         assert_eq!(client.message_count(), 1);
         assert_eq!(client.id(), id);
-        let plain = WasmSession::new(&id, &seed, -1, 0).unwrap();
+        let plain = WasmSession::new(&id, &seed, -1.0, 0).unwrap();
         let rec = plain.encrypt(b"x", &[]).unwrap();
         assert_eq!(plain.decrypt(&rec, &[]).unwrap(), b"x");
     }

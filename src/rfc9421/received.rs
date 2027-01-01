@@ -114,7 +114,7 @@ impl ReceivedSignature {
 
     /// Step 3: the signer that `keyid` names. `X-SAGE-DID`, when the message has
     /// it, must name the same DID.
-    pub(super) fn signer(&self, headers: &HeaderMap) -> Result<KeyRef, Rejection> {
+    pub(crate) fn signer(&self, headers: &HeaderMap) -> Result<KeyRef, Rejection> {
         let signer = self
             .params
             .key_id

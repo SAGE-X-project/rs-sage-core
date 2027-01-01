@@ -403,8 +403,14 @@
                     headers = JSON.parse(headersText);
                 }
 
-                const signedRequest = JSON.parse(
-                    httpSigner.signRequest(method, url, JSON.stringify(headers), new Uint8Array())
+                const request = new sage.WasmHttpRequest(
+                    method,
+                    url,
+                    JSON.stringify(Object.entries(headers)),
+                    new Uint8Array()
+                );
+                const signedRequest = Object.fromEntries(
+                    JSON.parse(httpSigner.signRequest(request))
                 );
 
                 log('httpSigningInfo', `

@@ -14,6 +14,8 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(feature = "ffi"), deny(unsafe_code))]
 
+#[cfg(any(feature = "ffi", feature = "wasm"))]
+mod bindings;
 mod clock;
 pub mod crypto;
 pub mod error;

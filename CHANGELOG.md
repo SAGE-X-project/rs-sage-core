@@ -5,7 +5,10 @@
 ### Documentation
 - The README and the crate documentation no longer claim alignment with
   1.0.0-draft.1. The crate claims no conformance level of SAGE
-  0.9.0-draft.1.1 yet; the next release aims at the Verifier level.
+  0.9.0-draft.1.1 yet.
+- All 116 vectors of the Verifier level pass: `crypto` 18, `jcs` 15, `rfc9421`
+  39 and `did` 44. CI runs them through the Rust API, and `rfc9421` and `did`
+  also through C and, in Node, through WebAssembly.
 - The README no longer lists AES-256-GCM, `no_std` support and `@query-param`.
 - `SECURITY.md` is the only security policy. It names GitHub's private
   vulnerability reporting as the way to report; `.github/SECURITY.md` is
@@ -44,13 +47,30 @@
   the keys and the endpoint of the record. Say whose card you asked for.
 - `did::sign_card` makes the card of an agent from its registry record and
   signs it. It returns the JSON text to publish.
+- C: `sage_http_check_request` and `sage_http_check_response` verify HTTP
+  messages with the registry record of the signer, which the host passes as JSON
+  (`SageRecord`) with the time of the read and the present time
+  (`SageHttpCheck`). `sage_http_claimed_signer` says whose record to read,
+  `sage_replay_guard_new` keeps the nonces, and the functions that end in
+  `_with_known_key` take a key that no record has. `sage_card_check` verifies an
+  agent card, `sage_record_evaluate` gives the keys of an agent,
+  `sage_jcs_canonicalize_signed` the canonical bytes of received signed JSON and
+  `sage_did_canonical` the canonical form of a DID. No argument has a default:
+  one that is missing or out of range gives `InvalidInput`. Of a refusal,
+  `sage_last_error` has the reason for the local log.
+- WebAssembly: the same as `checkRequest`, `checkResponse`, `claimedSigner`,
+  `checkRequestWithKnownKey`, `checkResponseWithKnownKey`, `verifyAgentCard`,
+  `evaluateRecord` and `jcsCanonicalizeSigned`, with the classes
+  `WasmReplayGuard`, `WasmHttpCheck`, `WasmRecord`, `WasmHttpRequest`,
+  `WasmHttpResponse` and `WasmAgent`. An error of a refusal has the members
+  `reason` and `detail` for the local log.
 - `did::Did`, a parsed `did:sage` DID that prints and compares in canonical
   form, and `did::KeyRef`, a `keyid` of a DID and an optional `#key-<n>`.
 - `did::evaluate` decides what the registry record of an agent can be used for
   (sage-spec 0.9.0-draft.1.1, 06 §3 and §3.1). It gives a `did::Agent` with the
   signing key and the KEM key, or a `Rejection`. The record (`did::Record`,
   `did::KeyEntry`) comes from a `did::RecordResolver`, which the host
-  implements; the crate has no chain client.
+  implements; the crate has no chain client. Both types can be read from JSON.
 - `Rejection`, an error whose text is always `authentication failed`. Its
   `reason()` and `detail()` are for the local log.
 - `rfc9421::{VerifierSettings, Expect, Verified}`, the settings of
@@ -144,6 +164,13 @@
   record.
 - `jcs::canonicalize`, `sage_jcs_canonicalize` and `jcsCanonicalize` read 128
   levels of nesting and refuse deeper JSON.
+- WebAssembly: `WasmHttpSigner.signRequest` takes a `WasmHttpRequest` and
+  `signResponse` a `WasmHttpRequest` and a `WasmHttpResponse`. Headers are a JSON
+  array of `[name, value]` pairs, in the arguments and in the result, so that a
+  repeated line is seen. An object with names as members is an error.
+- C: `sage_http_signer_sign_response` reads the body of the request too.
+- `sage_session_new` and `WasmSession` accept the roles 1, 0 and -1 and refuse
+  every other value.
 - The C functions refuse a NULL buffer with a length that is not 0, and a
   response status over 65535 or below 0.
 - `X25519KeyPair::diffie_hellman` returns an error when the shared value is
@@ -168,12 +195,14 @@
 - C: `SageVerifyOptions`, `sage_http_verifier_new`, `sage_http_verifier_free`,
   `sage_http_verifier_verify_request`, `sage_http_verifier_verify_request_with`
   and `sage_http_verifier_verify_response`. WebAssembly: `WasmHttpVerifier` and
-  `WasmVerifyOptions`. They took a public key and no registry record. Verify in
-  Rust or with the Go core until functions that take a record replace them.
+  `WasmVerifyOptions`. They took a public key and no registry record. Use
+  `sage_http_check_request`, `sage_http_check_response`, `checkRequest` and
+  `checkResponse`.
 - `did::{A2AAgentCard, A2AProof, A2APublicKey, A2AEndpoint, CardMetadata}` and
-  the module `did::a2a`, and with them `sage_a2a_card_verify` in C and
-  `verifyAgentCard` in WebAssembly. They checked a card without the registry.
-  Use `did::CardVerifier` and `did::sign_card`.
+  the module `did::a2a`, and with them `sage_a2a_card_verify` in C. They checked
+  a card without the registry. Use `did::CardVerifier`, `did::sign_card` and, in
+  C, `sage_card_check`. `verifyAgentCard` in WebAssembly now takes the DID that
+  was asked for, the record and the present time.
 - The module `validation`, which nothing in the crate used. `did::Did::parse`
   and `HttpVerifier` apply the limits of the specification.
 

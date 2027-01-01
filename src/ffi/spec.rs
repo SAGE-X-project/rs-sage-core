@@ -8,6 +8,7 @@
 #![allow(deprecated)]
 
 use super::*;
+use crate::jcs::SignedObject;
 use crate::session::{SecureSession, Session, SessionConfig};
 use std::ffi::CStr;
 
@@ -16,7 +17,7 @@ pub struct SageSession {
     inner: SecureSession,
 }
 
-unsafe fn write_out(data: &[u8], out: *mut c_uchar, out_len: *mut size_t) -> SageResult {
+pub(super) unsafe fn write_out(data: &[u8], out: *mut c_uchar, out_len: *mut size_t) -> SageResult {
     if out_len.is_null() {
         return SageErrorCode::InvalidInput.into();
     }
@@ -29,7 +30,7 @@ unsafe fn write_out(data: &[u8], out: *mut c_uchar, out_len: *mut size_t) -> Sag
     SageErrorCode::Success.into()
 }
 
-unsafe fn input<'a>(p: *const c_uchar, len: size_t) -> &'a [u8] {
+pub(super) unsafe fn input<'a>(p: *const c_uchar, len: size_t) -> &'a [u8] {
     if p.is_null() || len == 0 {
         &[]
     } else {
@@ -55,6 +56,59 @@ pub unsafe extern "C" fn sage_jcs_canonicalize(
 ) -> SageResult {
     match crate::jcs::canonicalize(input(input_ptr, input_len)) {
         Ok(c) => write_out(&c, out, out_len),
+        Err(e) => fail(e),
+    }
+}
+
+/// The canonical bytes of received signed JSON without its top-level member
+/// `signature_member`, which holds the signature and must be present: the
+/// bytes that the signature is over.
+///
+/// It reads the JSON by the rules for signed JSON (sage-spec 02 §2): at most 64
+/// KiB, 16 levels and 256 members or elements, no numbers, and no two names
+/// that differ only in case. Agent cards have `sage_card_check`.
+///
+/// # Safety
+/// `input_ptr` must point to `input_len` bytes; `signature_member` must be a
+/// NUL-terminated string; buffer convention for `out`.
+#[no_mangle]
+pub unsafe extern "C" fn sage_jcs_canonicalize_signed(
+    input_ptr: *const c_uchar,
+    input_len: size_t,
+    signature_member: *const c_char,
+    out: *mut c_uchar,
+    out_len: *mut size_t,
+) -> SageResult {
+    let Some(member) = super::http::c_str(signature_member) else {
+        return fail_with(
+            SageErrorCode::InvalidInput,
+            "signature_member is not a valid string",
+        );
+    };
+    match SignedObject::parse(input(input_ptr, input_len))
+        .and_then(|object| object.canonical_without(member))
+    {
+        Ok(canonical) => write_out(&canonical, out, out_len),
+        Err(e) => fail(e),
+    }
+}
+
+/// The canonical form of a DID, without NUL. Look a DID up in the registry and
+/// compare it in this form: `did:sage:eth:0xabc` is `did:sage:ethereum:0xabc`.
+///
+/// # Safety
+/// `did` must be a NUL-terminated string; buffer convention for `out`.
+#[no_mangle]
+pub unsafe extern "C" fn sage_did_canonical(
+    did: *const c_char,
+    out: *mut c_uchar,
+    out_len: *mut size_t,
+) -> SageResult {
+    let Some(did) = super::http::c_str(did) else {
+        return fail_with(SageErrorCode::InvalidInput, "did is not a valid string");
+    };
+    match crate::did::Did::parse(did) {
+        Ok(did) => write_out(did.to_string().as_bytes(), out, out_len),
         Err(e) => fail(e),
     }
 }
@@ -188,7 +242,8 @@ pub unsafe extern "C" fn sage_session_new(
     let result = match role {
         1 => SecureSession::with_role(id.to_string(), input(seed, seed_len), true, config),
         0 => SecureSession::with_role(id.to_string(), input(seed, seed_len), false, config),
-        _ => SecureSession::new(id.to_string(), input(seed, seed_len), config),
+        -1 => SecureSession::new(id.to_string(), input(seed, seed_len), config),
+        _ => return fail_with(SageErrorCode::InvalidInput, "role is not 1, 0 or -1"),
     };
     match result {
         Ok(s) => {
@@ -357,6 +412,62 @@ mod tests {
             sage_session_free(a);
             sage_session_free(b);
         }
+    }
+
+    #[test]
+    fn a_session_has_a_role_that_is_known() {
+        let (id, seed) = (CString::new("sid").unwrap(), [7u8; 32]);
+        for (role, known) in [(1, true), (0, true), (-1, true), (2, false), (-2, false)] {
+            let mut session = ptr::null_mut();
+            let result = unsafe {
+                sage_session_new(id.as_ptr(), seed.as_ptr(), 32, role, 256, &mut session)
+            };
+            assert_eq!(result == 0, known, "{role}");
+            assert_eq!(session.is_null(), !known, "{role}");
+            unsafe { sage_session_free(session) };
+        }
+    }
+
+    #[test]
+    fn signed_json_is_read_by_the_rules_for_signed_json() {
+        let canonical = |json: &str, member: *const c_char| {
+            let mut out = [0u8; 64];
+            let mut len = out.len();
+            let (input, size) = (json.as_ptr(), json.len());
+            let out_ptr = out.as_mut_ptr();
+            let result =
+                unsafe { sage_jcs_canonicalize_signed(input, size, member, out_ptr, &mut len) };
+            (result == 0).then(|| String::from_utf8(out[..len].to_vec()).unwrap())
+        };
+        let member = c"proof".as_ptr();
+        let signed = canonical(r#"{"b":"1","proof":{"x":"y"},"a":{"proof":"z"}}"#, member);
+        assert_eq!(signed.unwrap(), r#"{"a":{"proof":"z"},"b":"1"}"#);
+        for json in [
+            "",
+            "[]",
+            r#"{"a":"1"}"#,
+            r#"{"a":1,"proof":"x"}"#,
+            r#"{"a":"1","A":"2","proof":"x"}"#,
+            r#"{"proof":"x","proof":"x"}"#,
+        ] {
+            assert_eq!(canonical(json, member), None, "{json}");
+        }
+        assert_eq!(canonical(r#"{"proof":"x"}"#, ptr::null()), None);
+    }
+
+    #[test]
+    fn a_did_has_one_canonical_form() {
+        let canonical = |did: *const c_char| {
+            let mut out = [0u8; 64];
+            let mut len = out.len();
+            let result = unsafe { sage_did_canonical(did, out.as_mut_ptr(), &mut len) };
+            (result == 0).then(|| String::from_utf8(out[..len].to_vec()).unwrap())
+        };
+        let want = Some("did:sage:ethereum:0xabc".to_string());
+        assert_eq!(canonical(c"did:sage:ETH:0xabc".as_ptr()), want);
+        assert_eq!(canonical(c"did:sage:eth:0xabc#key-1".as_ptr()), None);
+        assert_eq!(canonical(c"did:web:x".as_ptr()), None);
+        assert_eq!(canonical(ptr::null()), None);
     }
 
     #[test]

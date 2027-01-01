@@ -177,7 +177,7 @@ pub unsafe extern "C" fn sage_public_key_export(
 
 /// Import a public key from bytes: 32 bytes for Ed25519, the canonical encoding
 /// of a point that is not of small order; 33, 64 (`X || Y`) or 65 bytes for
-/// secp256k1; 33 or 65 bytes for P-256
+/// secp256k1; 65 bytes for P-256
 ///
 /// # Safety
 /// The caller must ensure that:

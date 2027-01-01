@@ -44,6 +44,24 @@
 #define DEFAULT_REKEY_INTERVAL 256
 
 /**
+ * Key type enum for FFI
+ */
+typedef enum SageKeyType {
+  /**
+   * Ed25519 key type
+   */
+  SAGE_KEY_TYPE_ED25519 = 0,
+  /**
+   * Secp256k1 key type
+   */
+  SAGE_KEY_TYPE_SECP256K1 = 1,
+  /**
+   * P-256 key type
+   */
+  SAGE_KEY_TYPE_P256 = 2,
+} SageKeyType;
+
+/**
  * Key format enum for FFI
  */
 typedef enum SageKeyFormat {
@@ -64,24 +82,6 @@ typedef enum SageKeyFormat {
    */
   SAGE_KEY_FORMAT_JWK = 3,
 } SageKeyFormat;
-
-/**
- * Key type enum for FFI
- */
-typedef enum SageKeyType {
-  /**
-   * Ed25519 key type
-   */
-  SAGE_KEY_TYPE_ED25519 = 0,
-  /**
-   * Secp256k1 key type
-   */
-  SAGE_KEY_TYPE_SECP256K1 = 1,
-  /**
-   * P-256 key type
-   */
-  SAGE_KEY_TYPE_P256 = 2,
-} SageKeyType;
 
 /**
  * Error codes for FFI
@@ -131,6 +131,13 @@ typedef struct SageKeyPair SageKeyPair;
  * Opaque handle for PublicKey
  */
 typedef struct SagePublicKey SagePublicKey;
+
+/**
+ * The nonces that were used. Make one with `sage_replay_guard_new` when the
+ * process starts and use it for every request; several threads may use it at
+ * the same time.
+ */
+typedef struct SageReplayGuard SageReplayGuard;
 
 /**
  * Opaque handle for a session
@@ -192,6 +199,62 @@ typedef struct SageHttpRequest {
 } SageHttpRequest;
 
 /**
+ * What the host expects of one message
+ */
+typedef struct SageHttpCheck {
+  /**
+   * The DID of the signer. A server that does not know it yet asks
+   * `sage_http_claimed_signer`
+   */
+  const char *expected_did;
+  /**
+   * The present, in Unix seconds
+   */
+  int64_t now;
+  /**
+   * Largest age of a signature in seconds, 1 to 300 (300 is usual)
+   */
+  uint64_t max_age;
+  /**
+   * How many seconds `created` may be in the future, 0 to 300 (60 is usual)
+   */
+  uint64_t max_skew;
+} SageHttpCheck;
+
+/**
+ * A registry record that the host has read
+ *
+ * `json` is an object with exactly these members, as the registry returned
+ * them: the strings `did`, `name`, `description`, `endpoint`, `capabilities`
+ * (the JSON text as stored) and `owner`, the boolean `is_active`,
+ * `public_kem_key` in hex (`""` when it is not set), `created_at` and
+ * `updated_at` in Unix seconds, and the array `keys` of objects with `type`
+ * (0 secp256k1, 1 Ed25519, 2 X25519; these are the codes of the registry and
+ * not those of `SageKeyType`), `key_data` and `signature` in hex, the boolean
+ * `verified` and `created_at`. Hex is in lower case.
+ */
+typedef struct SageRecord {
+  /**
+   * The record as JSON
+   */
+  const unsigned char *json;
+  /**
+   * Length of `json`
+   */
+  size_t json_len;
+  /**
+   * When the registry was read, in Unix seconds. A cache keeps the time of
+   * the read
+   */
+  int64_t read_at;
+  /**
+   * How many seconds the record may be used for after that, 1 to 300 (60 is
+   * usual)
+   */
+  uint64_t max_age;
+} SageRecord;
+
+/**
  * HTTP response view for FFI
  */
 typedef struct SageHttpResponse {
@@ -217,6 +280,32 @@ typedef struct SageHttpResponse {
   size_t body_len;
 } SageHttpResponse;
 
+/**
+ * The keys of an active agent
+ */
+typedef struct SageAgentKeys {
+  /**
+   * Type of the signing key
+   */
+  enum SageKeyType signing_key_type;
+  /**
+   * The signing key: 32 bytes for Ed25519, 65 bytes for secp256k1
+   */
+  unsigned char signing_key[65];
+  /**
+   * Length of the signing key
+   */
+  size_t signing_key_len;
+  /**
+   * Whether the agent has a KEM key
+   */
+  bool has_kem_key;
+  /**
+   * The X25519 key for HPKE, when `has_kem_key` is true
+   */
+  unsigned char kem_key[32];
+} SageAgentKeys;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -232,7 +321,8 @@ SageResult sage_init(void);
 const char *sage_version(void);
 
 /**
- * Get the last error message (thread-local)
+ * The message of the last error of this thread, for the local log, or NULL.
+ * It is valid until the next call of this library by the thread.
  */
 const char *sage_last_error(void);
 
@@ -240,6 +330,144 @@ const char *sage_last_error(void);
  * Clear the last error message
  */
 void sage_clear_error(void);
+
+/**
+ * Create a replay guard that holds at most `per_signer` nonces of one signer
+ * and `total` nonces, each for ten minutes after `created`. 16384 and 131072
+ * are usual; a request for which there is no room is refused.
+ *
+ * `now` is the present in Unix seconds. The guard knows nothing of the time
+ * before, so it refuses requests that were created before `now` plus
+ * `max_skew`.
+ *
+ * # Safety
+ * `out` must be a valid pointer.
+ */
+SageResult sage_replay_guard_new(int64_t now,
+                                 size_t per_signer,
+                                 size_t total,
+                                 struct SageReplayGuard **out);
+
+/**
+ * Free a replay guard.
+ *
+ * # Safety
+ * `guard` must have been returned by `sage_replay_guard_new` or be NULL.
+ */
+void sage_replay_guard_free(struct SageReplayGuard *guard);
+
+/**
+ * The DID that the signature in `headers` names, in canonical form and
+ * without NUL. Nothing is verified: read the record of this DID, then check
+ * the message with it.
+ *
+ * # Safety
+ * `headers` must point to `headers_count` entries; buffer convention for `out`.
+ */
+SageResult sage_http_claimed_signer(const struct SageHttpHeader *headers,
+                                    size_t headers_count,
+                                    unsigned char *out,
+                                    size_t *out_len);
+
+/**
+ * Verify a signed request with the record of its signer and use up its nonce.
+ *
+ * The request is verified only when the result is `Success`. When it is not,
+ * use nothing of the request and answer with the status 401 and the body
+ * `authentication failed`. Then `sage_last_error` has the reason for the local
+ * log, such as `stale: created is too long ago`; do not send it to the peer.
+ * `VerificationFailed` means that the request or the record is refused, and
+ * `InvalidInput` that an argument is missing or out of range: no argument has
+ * a default.
+ *
+ * `request->uri` is the URI that the signer used: the origin that the host is
+ * configured with and the path as received. Do not take it from the `Host`
+ * header. `request->body` is the whole body as transferred.
+ *
+ * # Safety
+ * All pointers and the lengths next to them must be valid.
+ */
+SageResult sage_http_check_request(const struct SageReplayGuard *guard,
+                                   const struct SageHttpRequest *request,
+                                   const struct SageHttpCheck *check,
+                                   const struct SageRecord *record);
+
+/**
+ * `sage_http_check_request` with the key of `check->expected_did` that the
+ * host knows by other means, for example a P-256 key, which no record has.
+ * Nothing says that the agent is active or still has the key. Every other
+ * check is made.
+ *
+ * # Safety
+ * All pointers and the lengths next to them must be valid.
+ */
+SageResult sage_http_check_request_with_known_key(const struct SageReplayGuard *guard,
+                                                  const struct SageHttpRequest *request,
+                                                  const struct SageHttpCheck *check,
+                                                  const struct SagePublicKey *key);
+
+/**
+ * Verify the signed response to `request` with the record of its signer. The
+ * results are those of `sage_http_check_request`.
+ *
+ * `request` is the request as it was sent, with its signature and its body.
+ * No nonce is used up: the response covers the signature of the request.
+ *
+ * # Safety
+ * All pointers and the lengths next to them must be valid.
+ */
+SageResult sage_http_check_response(const struct SageHttpRequest *request,
+                                    const struct SageHttpResponse *response,
+                                    const struct SageHttpCheck *check,
+                                    const struct SageRecord *record);
+
+/**
+ * `sage_http_check_response` with the key of `check->expected_did` that the
+ * host knows by other means; see `sage_http_check_request_with_known_key`.
+ *
+ * # Safety
+ * All pointers and the lengths next to them must be valid.
+ */
+SageResult sage_http_check_response_with_known_key(const struct SageHttpRequest *request,
+                                                   const struct SageHttpResponse *response,
+                                                   const struct SageHttpCheck *check,
+                                                   const struct SagePublicKey *key);
+
+/**
+ * Decide what the record that was read for `did` can be used for at `now`
+ * (Unix seconds), and give the keys of the agent.
+ *
+ * A record of another DID, of an inactive agent, over the size limits, too
+ * old, or without a signing key gives `VerificationFailed`. Without `Success`
+ * `out` has no key.
+ *
+ * # Safety
+ * `did` must be a NUL-terminated string; `record` and `out` valid.
+ */
+SageResult sage_record_evaluate(const char *did,
+                                const struct SageRecord *record,
+                                int64_t now,
+                                struct SageAgentKeys *out);
+
+/**
+ * Verify the agent card of `wanted_did`, as it was received, with the record
+ * of that agent at `now` (Unix seconds). The results are those of
+ * `sage_http_check_request`.
+ *
+ * The card is refused unless its parts agree with each other, its proof
+ * verifies, and the record is of an active agent, lists the key of the proof
+ * as an eligible key and has the same endpoint. Take the keys from
+ * `sage_record_evaluate` and the endpoint from the record, not from the card.
+ *
+ * # Safety
+ * `card` must point to `card_len` bytes; `wanted_did` NUL-terminated;
+ * `record` valid.
+ */
+SageResult sage_card_check(const unsigned char *card,
+                           size_t card_len,
+                           const char *wanted_did,
+                           const struct SageRecord *record,
+                           int64_t now);
 
 /**
  * Export a key pair to a specific format
@@ -394,7 +622,8 @@ SageResult sage_http_signer_sign_request(const struct SageHttpSigner *signer,
 
 /**
  * Sign a response bound to the request it answers (reference responder
- * component set). Returns the headers to add to the response.
+ * component set). Returns the headers to add to the response. `request` is the
+ * signed request as received, with its body.
  *
  * # Safety
  * All pointers must be valid; `out_signed_headers` must have room for
@@ -585,7 +814,7 @@ SageResult sage_public_key_export(const struct SagePublicKey *public_key,
 /**
  * Import a public key from bytes: 32 bytes for Ed25519, the canonical encoding
  * of a point that is not of small order; 33, 64 (`X || Y`) or 65 bytes for
- * secp256k1; 33 or 65 bytes for P-256
+ * secp256k1; 65 bytes for P-256
  *
  * # Safety
  * The caller must ensure that:
@@ -609,6 +838,34 @@ SageResult sage_jcs_canonicalize(const unsigned char *input_ptr,
                                  size_t input_len,
                                  unsigned char *out,
                                  size_t *out_len);
+
+/**
+ * The canonical bytes of received signed JSON without its top-level member
+ * `signature_member`, which holds the signature and must be present: the
+ * bytes that the signature is over.
+ *
+ * It reads the JSON by the rules for signed JSON (sage-spec 02 §2): at most 64
+ * KiB, 16 levels and 256 members or elements, no numbers, and no two names
+ * that differ only in case. Agent cards have `sage_card_check`.
+ *
+ * # Safety
+ * `input_ptr` must point to `input_len` bytes; `signature_member` must be a
+ * NUL-terminated string; buffer convention for `out`.
+ */
+SageResult sage_jcs_canonicalize_signed(const unsigned char *input_ptr,
+                                        size_t input_len,
+                                        const char *signature_member,
+                                        unsigned char *out,
+                                        size_t *out_len);
+
+/**
+ * The canonical form of a DID, without NUL. Look a DID up in the registry and
+ * compare it in this form: `did:sage:eth:0xabc` is `did:sage:ethereum:0xabc`.
+ *
+ * # Safety
+ * `did` must be a NUL-terminated string; buffer convention for `out`.
+ */
+SageResult sage_did_canonical(const char *did, unsigned char *out, size_t *out_len);
 
 /**
  * Whether `did` is a well-formed `did:sage:<chain>:<identifier>` of at most
