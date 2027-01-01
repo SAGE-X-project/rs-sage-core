@@ -1,5 +1,6 @@
 //! HTTP message signing for RFC 9421 (sage-spec `03-rfc9421.md`).
 
+use crate::clock;
 use crate::crypto::{KeyPair, KeyType, Signer as CryptoSigner};
 use crate::error::{Error, Result};
 use crate::rfc9421::canonicalize::{
@@ -10,7 +11,6 @@ use crate::rfc9421::{
     format_signature_input, SignatureAlgorithm, SignatureComponent, SignatureParams,
 };
 use http::{HeaderValue, Request, Response};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Components SAGE signers cover on a request with a body
 /// (`03-rfc9421.md` §3). `content-type` and `content-digest` are dropped
@@ -117,10 +117,6 @@ impl HttpSigner {
 
     /// Fresh parameters: `keyid`, `alg`, `created = now`, random `nonce`.
     pub fn fresh_params(&self) -> Result<SignatureParams> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::Other("system time error".into()))?
-            .as_secs() as i64;
         Ok(SignatureParams {
             key_id: Some(self.key_id.clone()),
             alg: Some(
@@ -128,7 +124,7 @@ impl HttpSigner {
                     .identifier()
                     .to_string(),
             ),
-            created: Some(now),
+            created: Some(clock::unix_seconds()?),
             expires: None,
             nonce: Some(uuid::Uuid::new_v4().to_string()),
             tag: None,

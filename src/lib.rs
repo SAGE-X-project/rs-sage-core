@@ -14,6 +14,7 @@
 #![warn(missing_docs)]
 #![cfg_attr(not(feature = "ffi"), deny(unsafe_code))]
 
+mod clock;
 pub mod core;
 pub mod crypto;
 pub mod error;

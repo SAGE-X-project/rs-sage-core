@@ -97,6 +97,8 @@ harness = false
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # hpke's `getrandom` feature pulls getrandom 0.4, which needs the JS backend in browsers
 getrandom = { version = "0.4", features = ["wasm_js"] }
+# `std::time` has no clock here; src/clock.rs reads `Date.now()`
+js-sys = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring", "tls12"] }
