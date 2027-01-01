@@ -9,6 +9,7 @@ mod c;
 mod did;
 mod faults;
 mod http;
+mod peers;
 
 use sage_crypto_core::crypto::{KeyPair, KeyType};
 use serde_json::{json, Value};

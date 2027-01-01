@@ -71,7 +71,7 @@ fn invalid(detail: &str) -> Error {
     Error::InvalidInput(detail.into())
 }
 
-unsafe fn bytes_of<'a>(p: *const c_char, what: &str) -> Result<&'a [u8]> {
+pub(super) unsafe fn bytes_of<'a>(p: *const c_char, what: &str) -> Result<&'a [u8]> {
     if p.is_null() {
         Err(invalid(&format!("{what} is NULL")))
     } else {
@@ -100,11 +100,16 @@ pub(super) unsafe fn header_lines<'a>(
         .collect()
 }
 
-pub(super) unsafe fn body_of<'a>(ptr: *const c_uchar, len: size_t) -> Result<&'a [u8]> {
+/// Bytes may be NULL when there are none.
+pub(super) unsafe fn bytes_at<'a>(
+    ptr: *const c_uchar,
+    len: size_t,
+    what: &str,
+) -> Result<&'a [u8]> {
     if len == 0 {
         Ok(&[])
     } else if ptr.is_null() {
-        Err(invalid("the body is NULL"))
+        Err(invalid(&format!("{what} is NULL")))
     } else {
         Ok(slice::from_raw_parts(ptr, len))
     }
@@ -115,14 +120,14 @@ pub(super) unsafe fn body_of<'a>(ptr: *const c_uchar, len: size_t) -> Result<&'a
 pub(super) unsafe fn request_of(r: &SageHttpRequest) -> Result<Request<&[u8]>> {
     let (method, uri) = (bytes_of(r.method, "method")?, bytes_of(r.uri, "uri")?);
     let headers = bindings::header_map(header_lines(r.headers, r.headers_count)?)?;
-    let body = body_of(r.body, r.body_len)?;
+    let body = bytes_at(r.body, r.body_len, "the body")?;
     Ok(bindings::request(method, uri, headers, body)?)
 }
 
 /// See [`request_of`].
 pub(super) unsafe fn response_of(r: &SageHttpResponse) -> Result<Response<&[u8]>> {
     let headers = bindings::header_map(header_lines(r.headers, r.headers_count)?)?;
-    let body = body_of(r.body, r.body_len)?;
+    let body = bytes_at(r.body, r.body_len, "the body")?;
     Ok(bindings::response(r.status.into(), headers, body)?)
 }
 
@@ -149,10 +154,7 @@ unsafe fn emit_headers(
     names.push("signature");
     if names.len() > *out_count {
         *out_count = names.len();
-        return fail_with(
-            SageErrorCode::InvalidInput,
-            "output header buffer too small",
-        );
+        return too_small();
     }
     let mut headers = Vec::with_capacity(names.len());
     for name in names {
@@ -183,7 +185,7 @@ pub unsafe extern "C" fn sage_http_signer_new(
     out_signer: *mut *mut SageHttpSigner,
 ) -> SageResult {
     if keypair.is_null() || out_signer.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
     let signer = HttpSigner::new((*keypair).inner.clone());
     *out_signer = Box::into_raw(Box::new(SageHttpSigner { inner: signer }));
@@ -200,7 +202,7 @@ pub unsafe extern "C" fn sage_http_signer_set_key_id(
     key_id: *const c_char,
 ) -> SageResult {
     if signer.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
     let Some(key_id) = c_str(key_id) else {
         return fail_with(SageErrorCode::InvalidInput, "key_id is not a valid string");
@@ -240,7 +242,7 @@ pub unsafe extern "C" fn sage_http_signer_sign_request(
         || out_signed_headers.is_null()
         || out_headers_count.is_null()
     {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
     let request = match request_of(&*request) {
         Ok(request) => request,
@@ -263,6 +265,10 @@ pub unsafe extern "C" fn sage_http_signer_sign_request(
 /// component set). Returns the headers to add to the response. `request` is the
 /// signed request as received, with its body.
 ///
+/// Verify the request first (`sage_http_check_request`). This function checks
+/// the form of the signature fields of `request` and that the body matches
+/// `Content-Digest`, not the signature.
+///
 /// # Safety
 /// All pointers must be valid; `out_signed_headers` must have room for
 /// `*out_headers_count` entries.
@@ -280,7 +286,7 @@ pub unsafe extern "C" fn sage_http_signer_sign_response(
         || out_signed_headers.is_null()
         || out_headers_count.is_null()
     {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
     let (request, response) = match (request_of(&*request), response_of(&*response)) {
         (Ok(request), Ok(response)) => (request, response),

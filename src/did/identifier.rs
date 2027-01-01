@@ -24,6 +24,10 @@ const METHOD: &str = "did:sage:";
 /// an alias or in another case, the identifier is exact. `to_string` gives
 /// the canonical form. Byte strings that embed a DID, such as the proof of
 /// possession challenge, use the text as sent instead.
+///
+/// The limit of 256 bytes is for the DID as sent. The canonical form of one with
+/// an alias can have up to five bytes more; compare it and look it up, but do
+/// not send it: [`Did::parse`] refuses it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Did {
     chain: Chain,
@@ -36,8 +40,27 @@ impl Did {
     /// A DID URL (`DID#fragment`) is not a DID.
     pub fn parse(text: &str) -> Result<Self> {
         if text.len() > MAX_DID_BYTES {
-            return Err(Error::InvalidInput("DID exceeds 256 bytes".into()));
+            return Err(too_long());
         }
+        Self::read(text)
+    }
+
+    /// Read the DID that a host gives, which can be the canonical form of any
+    /// DID that [`Did::parse`] reads.
+    #[cfg(any(feature = "ffi", feature = "wasm", test))]
+    pub(crate) fn from_host(text: &str) -> Result<Self> {
+        let did = Self::read(text)?;
+        // Both aliases have three letters.
+        let with_alias = METHOD.len() + "eth:".len() + did.identifier.len();
+        let is_canonical = with_alias <= MAX_DID_BYTES && did.to_string() == text;
+        if text.len() <= MAX_DID_BYTES || is_canonical {
+            Ok(did)
+        } else {
+            Err(too_long())
+        }
+    }
+
+    fn read(text: &str) -> Result<Self> {
         let (chain, identifier) = text
             .strip_prefix(METHOD)
             .and_then(|rest| rest.split_once(':'))
@@ -66,6 +89,10 @@ impl Did {
     pub fn identifier(&self) -> &str {
         &self.identifier
     }
+}
+
+fn too_long() -> Error {
+    Error::InvalidInput("DID exceeds 256 bytes".into())
 }
 
 impl std::fmt::Display for Did {
@@ -226,9 +253,18 @@ mod tests {
         };
         assert!(Did::parse(&sized("ethereum", 256)).is_ok());
         assert!(Did::parse(&sized("ethereum", 257)).is_err());
-        // The canonical form of an alias may be longer.
-        let did = Did::parse(&sized("eth", 256)).unwrap();
-        assert_eq!(did.to_string().len(), 261);
+        // The canonical form of an alias may be longer. A host may give it.
+        for (alias, chain, longest) in [("eth", "ethereum", 261), ("sol", "solana", 259)] {
+            let did = Did::parse(&sized(alias, 256)).unwrap();
+            assert_eq!(did.to_string(), sized(chain, longest));
+            assert!(Did::parse(&did.to_string()).is_err());
+            assert_eq!(Did::from_host(&did.to_string()).unwrap(), did);
+            assert!(Did::from_host(&sized(chain, longest + 1)).is_err());
+            assert!(Did::from_host(&sized(&chain.to_uppercase(), 257)).is_err());
+            assert!(Did::from_host(&sized(alias, 256)).is_ok());
+            assert!(Did::from_host(&sized(alias, 257)).is_err());
+        }
+        assert!(Did::from_host("key-1").is_err());
     }
 
     #[test]

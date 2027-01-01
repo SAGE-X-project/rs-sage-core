@@ -13,7 +13,7 @@ pub unsafe extern "C" fn sage_keypair_generate(
     out_keypair: *mut *mut SageKeyPair,
 ) -> SageResult {
     if out_keypair.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     match KeyPair::generate(key_type.into()) {
@@ -22,7 +22,7 @@ pub unsafe extern "C" fn sage_keypair_generate(
             *out_keypair = Box::into_raw(boxed);
             SageErrorCode::Success.into()
         }
-        Err(e) => SageErrorCode::from(e).into(),
+        Err(e) => fail(e),
     }
 }
 
@@ -49,7 +49,7 @@ pub unsafe extern "C" fn sage_keypair_get_public_key(
     out_public_key: *mut *mut SagePublicKey,
 ) -> SageResult {
     if keypair.is_null() || out_public_key.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     let keypair = &(*keypair).inner;
@@ -73,7 +73,7 @@ pub unsafe extern "C" fn sage_keypair_get_key_id(
     out_len: *mut size_t,
 ) -> SageResult {
     if keypair.is_null() || out_key_id.is_null() || out_len.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     let keypair = &(*keypair).inner;
@@ -82,7 +82,7 @@ pub unsafe extern "C" fn sage_keypair_get_key_id(
 
     if key_id_bytes.len() > *out_len {
         *out_len = key_id_bytes.len();
-        return SageErrorCode::InvalidInput.into();
+        return too_small();
     }
 
     ptr::copy_nonoverlapping(
@@ -132,7 +132,7 @@ pub unsafe extern "C" fn sage_keypair_export(
         || out_public_key.is_null()
         || public_key_len.is_null()
     {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     let keypair = &(*keypair).inner;
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn sage_keypair_export(
     let private_bytes = keypair.private_key_bytes();
     if private_bytes.len() > *private_key_len {
         *private_key_len = private_bytes.len();
-        return SageErrorCode::InvalidInput.into();
+        return too_small();
     }
     ptr::copy_nonoverlapping(private_bytes.as_ptr(), out_private_key, private_bytes.len());
     *private_key_len = private_bytes.len();
@@ -150,7 +150,7 @@ pub unsafe extern "C" fn sage_keypair_export(
     let public_bytes = keypair.public_key_bytes();
     if public_bytes.len() > *public_key_len {
         *public_key_len = public_bytes.len();
-        return SageErrorCode::InvalidInput.into();
+        return too_small();
     }
     ptr::copy_nonoverlapping(public_bytes.as_ptr(), out_public_key, public_bytes.len());
     *public_key_len = public_bytes.len();
@@ -174,7 +174,7 @@ pub unsafe extern "C" fn sage_keypair_import(
     out_keypair: *mut *mut SageKeyPair,
 ) -> SageResult {
     if private_key.is_null() || out_keypair.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     let private_key_slice = slice::from_raw_parts(private_key, private_key_len);
@@ -185,6 +185,6 @@ pub unsafe extern "C" fn sage_keypair_import(
             *out_keypair = Box::into_raw(boxed);
             SageErrorCode::Success.into()
         }
-        Err(e) => SageErrorCode::from(e).into(),
+        Err(e) => fail(e),
     }
 }

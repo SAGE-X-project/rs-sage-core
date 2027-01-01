@@ -12,7 +12,7 @@
 //! the message. `sage_last_error` then has the reason for the local log, such
 //! as `stale: created is too long ago`. Never send it to the peer.
 
-use super::http::{body_of, c_str, header_lines, request_of, response_of};
+use super::http::{bytes_at, c_str, header_lines, request_of, response_of};
 use super::spec::{input, write_out};
 use super::*;
 use crate::bindings::{self, At, Expected, GivenRecord, Guard, KeySource};
@@ -102,7 +102,7 @@ fn missing(what: &str) -> Error {
 }
 
 unsafe fn did_of(did: *const c_char) -> Result<Did> {
-    Did::parse(c_str(did).ok_or_else(|| missing("the DID"))?)
+    Did::from_host(c_str(did).ok_or_else(|| missing("the DID"))?)
 }
 
 unsafe fn record_of(record: *const SageRecord) -> Result<Arc<GivenRecord>> {
@@ -218,8 +218,8 @@ pub unsafe extern "C" fn sage_replay_guard_free(guard: *mut SageReplayGuard) {
 }
 
 /// The DID that the signature in `headers` names, in canonical form and
-/// without NUL. Nothing is verified: read the record of this DID, then check
-/// the message with it.
+/// without NUL. It has at most 261 bytes. Nothing is verified: read the record
+/// of this DID, then check the message with it.
 ///
 /// Use it for requests. A client knows who answers its request and gives
 /// that DID to `sage_http_check_response`, not the one that the response names.
@@ -362,5 +362,10 @@ pub unsafe extern "C" fn sage_card_check(
     record: *const SageRecord,
     now: f64,
 ) -> SageResult {
-    code(check_card(body_of(card, card_len), wanted_did, record, now))
+    code(check_card(
+        bytes_at(card, card_len, "the card"),
+        wanted_did,
+        record,
+        now,
+    ))
 }

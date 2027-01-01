@@ -6,21 +6,38 @@
 //! [`Error::InvalidInput`]. Whatever a peer can cause is a [`Rejection`].
 
 use crate::clock::{self, Clock};
-use crate::crypto::PublicKey;
+use crate::crypto::{KeyType, PublicKey};
 use crate::did::record::{evaluate_within, MAX_RESOLUTION_AGE};
-use crate::did::{Agent, CardVerifier, Did, RecordResolver, ResolvedRecord, VerifiedCard};
+use crate::did::{
+    verify_key_pop, Agent, CardVerifier, Did, RecordResolver, ResolvedRecord, VerifiedCard,
+};
 use crate::error::{Error, Result};
+use crate::jcs::SignedObject;
 use crate::rejection::{Reason, Rejection};
 use crate::rfc9421::{
     Expect, HttpVerifier, MemoryReplayGuard, ReceivedSignature, ReplayError, ReplayGuard,
     Reservation, VerifierSettings,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use serde::de::{DeserializeOwned, IgnoredAny};
 use std::sync::Arc;
 use std::time::Duration;
 
 fn invalid(detail: &str) -> Error {
     Error::InvalidInput(detail.into())
+}
+
+/// Read JSON that the host wrote around texts of a peer. A fault in the JSON is
+/// one of the host; a text in it that is not Unicode is refused with `reason`.
+pub(crate) fn from_json<T: DeserializeOwned>(json: &[u8], what: &str, reason: Reason) -> Result<T> {
+    serde_json::from_slice(json).map_err(|e| {
+        // This does not look at the characters of a text.
+        if e.is_syntax() && serde_json::from_slice::<IgnoredAny>(json).is_ok() {
+            Rejection::new(reason, format!("{what}: {e}")).into()
+        } else {
+            Error::InvalidInput(format!("{what}: {e}"))
+        }
+    })
 }
 
 /// The time that the host gives for one check.
@@ -56,8 +73,7 @@ impl GivenRecord {
     /// time of the read in Unix seconds, and `max_age` how many seconds the
     /// record may be used for.
     pub fn parse(json: &[u8], read_at: i64, max_age: u64) -> Result<Self> {
-        let record = serde_json::from_slice(json)
-            .map_err(|e| Error::InvalidInput(format!("the record: {e}")))?;
+        let record = from_json(json, "the record", Reason::Resolution)?;
         if read_at <= 0 {
             return Err(invalid("the time when the record was read is missing"));
         }
@@ -93,10 +109,11 @@ pub(crate) struct Expected {
 }
 
 impl Expected {
-    /// The time in Unix seconds and the limits in seconds.
+    /// The signer as [`claimed_signer`] gives it or as it was sent, the time in
+    /// Unix seconds and the limits in seconds.
     pub fn new(signer: &str, now: f64, max_age: u64, max_skew: u64) -> Result<Self> {
         Ok(Expected {
-            signer: Did::parse(signer)?,
+            signer: Did::from_host(signer)?,
             now: At::new(now)?,
             max_age: Duration::from_secs(max_age),
             max_skew: Duration::from_secs(max_skew),
@@ -220,6 +237,49 @@ pub(crate) fn check_card(
 pub(crate) fn claimed_signer(headers: &HeaderMap) -> std::result::Result<String, Rejection> {
     let signature = ReceivedSignature::parse(headers, None)?;
     Ok(signature.signer(headers)?.did().to_string())
+}
+
+// ----- other things that a peer sends -----
+
+/// A DID as a peer wrote it.
+pub(crate) fn received_did(text: &[u8]) -> std::result::Result<Did, Rejection> {
+    let refuse = |detail: String| Rejection::new(Reason::Identifier, detail);
+    let text = std::str::from_utf8(text).map_err(|_| refuse("the DID is not UTF-8".into()))?;
+    Did::parse(text).map_err(|e| refuse(e.to_string()))
+}
+
+/// Verify the proof of possession of a key of the record of `did`.
+pub(crate) fn check_key_pop(
+    did: &[u8],
+    key_type: KeyType,
+    key: &[u8],
+    proof: &[u8],
+) -> std::result::Result<(), Rejection> {
+    let refuse = |detail: String| Rejection::new(Reason::KeyNotEligible, detail);
+    let did = std::str::from_utf8(did).map_err(|_| refuse("the DID is not UTF-8".into()))?;
+    verify_key_pop(did, key_type, key, proof).map_err(|e| refuse(e.to_string()))
+}
+
+/// The bytes that the signature in the member `signature` of `json` is over.
+pub(crate) fn signed_bytes(
+    json: &[u8],
+    signature: &str,
+) -> std::result::Result<Vec<u8>, Rejection> {
+    SignedObject::receive(json)?
+        .canonical_without(signature)
+        .map_err(|e| Rejection::new(Reason::Malformed, e.to_string()))
+}
+
+/// The error for a record that a session does not open. What is not caused by
+/// the record, such as a session that has expired, stays as it is.
+pub(crate) fn unopened(error: Error) -> Error {
+    let reason = match error {
+        Error::InvalidInput(_) => Reason::Malformed,
+        Error::CryptoError(_) => Reason::Signature,
+        Error::Verification(_) => Reason::Replay,
+        other => return other,
+    };
+    Rejection::new(reason, error.to_string()).into()
 }
 
 // ----- messages -----

@@ -20,7 +20,8 @@ pub enum Reason {
     Duplicate,
     /// The signature has a parameter that is not defined.
     UnknownMember,
-    /// `keyid` is not a `did:sage` DID with an optional `#key-<n>`.
+    /// A DID is not a `did:sage` DID, or `keyid` not one with an optional
+    /// `#key-<n>`.
     Identifier,
     /// The parameters of the signature are not the ones of the profile.
     Parameters,
@@ -45,11 +46,12 @@ pub enum Reason {
     Future,
     /// `expires` has passed, or is not after `created`.
     Expired,
-    /// The signature does not verify.
+    /// The signature does not verify, or the record of a session does not open.
     Signature,
     /// `Content-Digest` is missing or does not match the body.
     Digest,
-    /// The nonce was used, or the signature is older than the replay store.
+    /// The nonce was used, or the signature is older than the replay store. Also
+    /// a record of a session that was opened before or is too old.
     Replay,
     /// The replay store is full.
     ReplayFull,
@@ -61,7 +63,8 @@ pub enum Reason {
     ResolutionStale,
     /// The agent is not active.
     Inactive,
-    /// No listed signing key has a valid proof of possession.
+    /// No listed signing key has a valid proof of possession, or the one that was
+    /// checked is not valid.
     KeyNotEligible,
 }
 

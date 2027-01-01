@@ -1,14 +1,31 @@
 //! FFI functions for signature operations
 
+use super::http::bytes_at;
 use super::*;
 use crate::crypto::{Signer, Verifier};
+
+/// Whether `verify` accepts the message and the signature.
+unsafe fn verified(
+    message: *const c_uchar,
+    message_len: size_t,
+    verify: impl FnOnce(&[u8]) -> crate::error::Result<()>,
+) -> SageResult {
+    let message = match bytes_at(message, message_len, "message") {
+        Ok(message) => message,
+        Err(e) => return fail(e),
+    };
+    match verify(message) {
+        Ok(()) => SageErrorCode::Success.into(),
+        Err(e) => fail(Rejection::new(Reason::Signature, e.to_string()).into()),
+    }
+}
 
 /// Sign a message
 ///
 /// # Safety
 /// The caller must ensure that:
 /// - `keypair` is a valid pointer
-/// - `message` is a valid pointer to message bytes
+/// - `message` is a valid pointer to message bytes, or NULL when there are none
 /// - `message_len` is the correct length
 /// - `out_signature` is a valid pointer to a `*mut SageSignature`
 #[no_mangle]
@@ -18,20 +35,20 @@ pub unsafe extern "C" fn sage_sign(
     message_len: size_t,
     out_signature: *mut *mut SageSignature,
 ) -> SageResult {
-    if keypair.is_null() || message.is_null() || out_signature.is_null() {
-        return SageErrorCode::InvalidInput.into();
+    if keypair.is_null() || out_signature.is_null() {
+        return null_argument();
     }
 
     let keypair = &(*keypair).inner;
-    let message_slice = slice::from_raw_parts(message, message_len);
+    let message = bytes_at(message, message_len, "message");
 
-    match keypair.sign(message_slice) {
+    match message.and_then(|message| keypair.sign(message)) {
         Ok(signature) => {
             let boxed = Box::new(SageSignature { inner: signature });
             *out_signature = Box::into_raw(boxed);
             SageErrorCode::Success.into()
         }
-        Err(e) => SageErrorCode::from(e).into(),
+        Err(e) => fail(e),
     }
 }
 
@@ -40,7 +57,7 @@ pub unsafe extern "C" fn sage_sign(
 /// # Safety
 /// The caller must ensure that:
 /// - `keypair` is a valid pointer
-/// - `message` is a valid pointer to message bytes
+/// - `message` is a valid pointer to message bytes, or NULL when there are none
 /// - `message_len` is the correct length
 /// - `signature` is a valid pointer
 #[no_mangle]
@@ -50,18 +67,15 @@ pub unsafe extern "C" fn sage_verify_with_keypair(
     message_len: size_t,
     signature: *const SageSignature,
 ) -> SageResult {
-    if keypair.is_null() || message.is_null() || signature.is_null() {
-        return SageErrorCode::InvalidInput.into();
+    if keypair.is_null() || signature.is_null() {
+        return null_argument();
     }
 
     let keypair = &(*keypair).inner;
-    let message_slice = slice::from_raw_parts(message, message_len);
     let signature = &(*signature).inner;
-
-    match keypair.verify(message_slice, signature) {
-        Ok(()) => SageErrorCode::Success.into(),
-        Err(_) => SageErrorCode::VerificationFailed.into(),
-    }
+    verified(message, message_len, |message| {
+        keypair.verify(message, signature)
+    })
 }
 
 /// Verify a signature with a public key
@@ -69,7 +83,7 @@ pub unsafe extern "C" fn sage_verify_with_keypair(
 /// # Safety
 /// The caller must ensure that:
 /// - `public_key` is a valid pointer
-/// - `message` is a valid pointer to message bytes
+/// - `message` is a valid pointer to message bytes, or NULL when there are none
 /// - `message_len` is the correct length
 /// - `signature` is a valid pointer
 #[no_mangle]
@@ -79,18 +93,15 @@ pub unsafe extern "C" fn sage_verify_with_public_key(
     message_len: size_t,
     signature: *const SageSignature,
 ) -> SageResult {
-    if public_key.is_null() || message.is_null() || signature.is_null() {
-        return SageErrorCode::InvalidInput.into();
+    if public_key.is_null() || signature.is_null() {
+        return null_argument();
     }
 
     let public_key = &(*public_key).inner;
-    let message_slice = slice::from_raw_parts(message, message_len);
     let signature = &(*signature).inner;
-
-    match public_key.verify(message_slice, signature) {
-        Ok(()) => SageErrorCode::Success.into(),
-        Err(_) => SageErrorCode::VerificationFailed.into(),
-    }
+    verified(message, message_len, |message| {
+        public_key.verify(message, signature)
+    })
 }
 
 /// Free a signature
@@ -118,7 +129,7 @@ pub unsafe extern "C" fn sage_signature_export(
     out_len: *mut size_t,
 ) -> SageResult {
     if signature.is_null() || out_bytes.is_null() || out_len.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     let signature = &(*signature).inner;
@@ -126,7 +137,7 @@ pub unsafe extern "C" fn sage_signature_export(
 
     if sig_bytes.len() > *out_len {
         *out_len = sig_bytes.len();
-        return SageErrorCode::InvalidInput.into();
+        return too_small();
     }
 
     ptr::copy_nonoverlapping(sig_bytes.as_ptr(), out_bytes, sig_bytes.len());
@@ -159,7 +170,7 @@ pub unsafe extern "C" fn sage_public_key_export(
     out_len: *mut size_t,
 ) -> SageResult {
     if public_key.is_null() || out_bytes.is_null() || out_len.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     let public_key = &(*public_key).inner;
@@ -167,7 +178,7 @@ pub unsafe extern "C" fn sage_public_key_export(
 
     if key_bytes.len() > *out_len {
         *out_len = key_bytes.len();
-        return SageErrorCode::InvalidInput.into();
+        return too_small();
     }
 
     ptr::copy_nonoverlapping(key_bytes.as_ptr(), out_bytes, key_bytes.len());
@@ -193,7 +204,7 @@ pub unsafe extern "C" fn sage_public_key_import(
     out_public_key: *mut *mut SagePublicKey,
 ) -> SageResult {
     if bytes.is_null() || out_public_key.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     let bytes_slice = slice::from_raw_parts(bytes, bytes_len);
@@ -204,6 +215,6 @@ pub unsafe extern "C" fn sage_public_key_import(
             *out_public_key = Box::into_raw(boxed);
             SageErrorCode::Success.into()
         }
-        Err(e) => SageErrorCode::from(e).into(),
+        Err(e) => fail(e),
     }
 }

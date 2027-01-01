@@ -54,7 +54,7 @@ static int http_example(const SageKeyPair* keypair) {
     double now = (double)clock.tv_sec + (double)clock.tv_nsec / 1e9;
     int ok = 0;
     char json[1024];
-    char signer_did[256];
+    char signer_did[262]; /* the canonical form has at most 261 bytes */
     size_t signer_did_len = sizeof(signer_did) - 1;
     SageHttpHeader headers[4] = {{"content-type", "application/json"}};
     size_t added = 3;

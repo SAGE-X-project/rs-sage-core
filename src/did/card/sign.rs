@@ -48,12 +48,13 @@ pub fn sign_card(resolved: &ResolvedRecord, key: &KeyPair, clock: &dyn Clock) ->
             _ => None,
         })
         .ok_or_else(|| refuse("the key is not an eligible key of the record"))?;
-    let card = project(record, &did, &keys)?;
+    let shown = shown(&did, &record.did);
+    let card = project(record, &shown, &keys)?;
     let signed = |signature: &[u8]| -> Result<String> {
         let proof = object([
             ("type", text(proof_type)),
             ("created", text(timestamp(created)?)),
-            ("verificationMethod", text(key_id(&did, signer))),
+            ("verificationMethod", text(key_id(&shown, signer))),
             ("proofPurpose", text(ASSERTION)),
             ("proofValue", text(bs58::encode(signature).into_string())),
         ]);
@@ -76,8 +77,19 @@ fn invalid(rejection: Rejection) -> Error {
     refuse(rejection.detail())
 }
 
+/// The DID as the card has it: in canonical form, or as the record has it when
+/// that form is longer than a DID may be.
+fn shown(did: &Did, stored: &str) -> String {
+    let canonical = did.to_string();
+    if Did::parse(&canonical).is_ok() {
+        canonical
+    } else {
+        stored.into()
+    }
+}
+
 /// The members of the card without `proof`.
-fn project(record: &Record, did: &Did, keys: &[EligibleKey]) -> Result<Vec<(String, Value)>> {
+fn project(record: &Record, did: &str, keys: &[EligibleKey]) -> Result<Vec<(String, Value)>> {
     if record.created_at <= 0 || record.updated_at <= 0 {
         return Err(refuse("the record has no creation or update time"));
     }
@@ -96,7 +108,7 @@ fn project(record: &Record, did: &Did, keys: &[EligibleKey]) -> Result<Vec<(Stri
         object([
             ("id", text(key_id(did, key))),
             ("type", text(SUITES[usize::from(key.code)].key)),
-            ("controller", text(did.to_string())),
+            ("controller", text(did)),
             (
                 "publicKeyBase58",
                 text(bs58::encode(&key.bytes).into_string()),
@@ -106,7 +118,7 @@ fn project(record: &Record, did: &Did, keys: &[EligibleKey]) -> Result<Vec<(Stri
     });
     Ok([
         ("@context", texts(CONTEXT)),
-        ("id", text(did.to_string())),
+        ("id", text(did)),
         ("type", texts(TYPE)),
         ("name", text(record.name.clone())),
         ("description", text(record.description.clone())),
@@ -120,7 +132,7 @@ fn project(record: &Record, did: &Did, keys: &[EligibleKey]) -> Result<Vec<(Stri
     .into())
 }
 
-fn key_id(did: &Did, key: &EligibleKey) -> String {
+fn key_id(did: &str, key: &EligibleKey) -> String {
     format!("{did}#key-{}", key.position)
 }
 

@@ -61,6 +61,44 @@ fn a_card_lists_the_eligible_keys_at_their_places_in_the_record() {
     }
 }
 
+/// A DID has at most 256 bytes as it is stored. Its canonical form, which a card
+/// shows when it can, may have more.
+#[test]
+fn an_agent_with_a_long_alias_has_a_card() {
+    let key = ed(1);
+    for (chain, size, shows_canonical) in [
+        ("ethereum", 256, true),
+        ("eth", 251, true),
+        ("eth", 252, false),
+        ("eth", 256, false),
+        ("sol", 253, true),
+        ("sol", 256, false),
+    ] {
+        let start = format!("did:sage:{chain}:");
+        let stored = format!("{start}{}", "a".repeat(size - start.len()));
+        let did = Did::parse(&stored).unwrap();
+        let record = Record {
+            did: stored.clone(),
+            ..record(vec![listed(&key, &stored)])
+        };
+        let text = try_sign(&key, &record).unwrap();
+        let card: Value = serde_json::from_str(&text).unwrap();
+        let shown = if shows_canonical {
+            did.to_string()
+        } else {
+            stored
+        };
+        assert_eq!(card["id"], shown, "{chain} {size}");
+        assert_eq!(card["publicKey"][0]["controller"], shown);
+        assert_eq!(
+            card["proof"]["verificationMethod"],
+            format!("{shown}#key-1")
+        );
+        let verified = Check::against(&record).verify(text).unwrap();
+        assert_eq!(verified.agent().did(), &did);
+    }
+}
+
 /// The registry may store a secp256k1 key in another encoding, and the proof
 /// of possession is over the stored bytes. The card shows one encoding.
 #[test]

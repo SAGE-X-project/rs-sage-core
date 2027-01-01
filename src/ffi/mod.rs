@@ -2,6 +2,7 @@
 
 use crate::crypto::{KeyPair, KeyType, PublicKey};
 use crate::error::Error;
+use crate::rejection::{Reason, Rejection};
 use libc::{c_char, c_int, c_uchar, size_t};
 use std::ffi::{CStr, CString};
 use std::ptr;
@@ -157,10 +158,22 @@ pub(crate) fn fail(err: Error) -> SageResult {
 
 /// Record a message for `sage_last_error` and return `code`.
 pub(crate) fn fail_with(code: SageErrorCode, message: &str) -> SageResult {
+    // A C string ends at NUL.
+    let message = CString::new(message.replace('\0', "\\0")).unwrap_or_default();
     LAST_ERROR.with(|last| {
-        *last.borrow_mut() = CString::new(message).ok();
+        *last.borrow_mut() = Some(message);
     });
     code.into()
+}
+
+/// The result when a pointer that a function needs is NULL.
+fn null_argument() -> SageResult {
+    fail_with(SageErrorCode::InvalidInput, "an argument is NULL")
+}
+
+/// The result when a buffer has no room. Its length then says how much it needs.
+fn too_small() -> SageResult {
+    fail_with(SageErrorCode::InvalidInput, "output buffer too small")
 }
 
 /// Clear the thread-local error message
@@ -170,8 +183,9 @@ fn clear_last_error() {
     });
 }
 
-/// The message of the last error of this thread, for the local log, or NULL.
-/// It is valid until the next call of this library by the thread.
+/// The message of the last error of this thread, for the local log, or NULL when
+/// there was none. Every function that returns an error sets it. It is valid
+/// until the next call of this library by the thread.
 #[no_mangle]
 pub extern "C" fn sage_last_error() -> *const c_char {
     LAST_ERROR.with(|last| {
