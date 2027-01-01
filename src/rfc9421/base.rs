@@ -4,7 +4,8 @@
 use super::components::SignatureComponent::{
     self, Authority, Header, Method, Query, Req, Scheme, Status, TargetUri,
 };
-use super::received::{ReceivedSignature, CONTENT_DIGEST, SIGNATURE};
+use super::digest::check_body;
+use super::received::{signature_fields, ReceivedSignature, CONTENT_DIGEST, SIGNATURE};
 use super::target::Target;
 use super::SignatureAlgorithm;
 use crate::rejection::{Reason, Rejection};
@@ -75,6 +76,25 @@ pub(super) fn request_base(
     })
 }
 
+/// Check the request that a response answers: it is signed, its signature fields
+/// keep the rules for every signed message, and its digest is that of its body.
+/// Its signature is not verified: a server does that before it answers.
+fn check_answered(request: &RequestParts<'_>) -> Result<(), Rejection> {
+    if !request.headers.contains_key(SIGNATURE) {
+        return Err(Rejection::new(
+            Reason::UnsignedRequest,
+            "the request that the response answers has no signature",
+        ));
+    }
+    if !request.body.is_empty() && !request.headers.contains_key(CONTENT_DIGEST) {
+        return Err(refuse_coverage(
+            "the request has a body but no Content-Digest",
+        ));
+    }
+    signature_fields(request.headers)?;
+    check_body(request.headers, request.body)
+}
+
 /// Check the parameters and the coverage of the signature of a response to
 /// `request`, and rebuild the text that it signs.
 pub(super) fn response_base(
@@ -83,18 +103,7 @@ pub(super) fn response_base(
     request: &RequestParts<'_>,
 ) -> Result<String, Rejection> {
     check_params(signature)?;
-    if !request.headers.contains_key(SIGNATURE) {
-        return Err(Rejection::new(
-            Reason::UnsignedRequest,
-            "the request that the response answers has no signature",
-        ));
-    }
-    let has_digest = request.headers.contains_key(CONTENT_DIGEST);
-    if !request.body.is_empty() && !has_digest {
-        return Err(refuse_coverage(
-            "the request has a body but no Content-Digest",
-        ));
-    }
+    check_answered(request)?;
     let covered = signature.components();
     check_covered(covered, |component| match component {
         Status | Header(_) => true,
@@ -111,7 +120,7 @@ pub(super) fn response_base(
         Authority.req(),
         Header(SIGNATURE.into()).req(),
     ];
-    if has_digest {
+    if request.headers.contains_key(CONTENT_DIGEST) {
         required.push(Header(CONTENT_DIGEST.into()).req());
     }
     if !response.body.is_empty() {
@@ -250,6 +259,7 @@ fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rfc9421::content_digest;
 
     const PARAMS: &str = r#"keyid="k";created=1;nonce="0123456789abcdef""#;
     const REQUEST: &str = r#""@method" "@target-uri" "@authority""#;
@@ -263,8 +273,9 @@ mod tests {
         Request::builder()
             .method("POST")
             .uri(uri)
-            .header("content-digest", "digest")
-            .header("signature", "signature")
+            .header("content-digest", content_digest(b""))
+            .header("signature-input", "sig1=()")
+            .header("signature", "sig1=:AQ==:")
             .header("x-a", " one ")
             .header("x-a", "two\t")
             .header("x-empty", "")
@@ -318,6 +329,7 @@ mod tests {
     #[test]
     fn a_response_base_takes_the_components_with_req_from_the_request() {
         let covered = format!(r#"{RESPONSE} "@query";req "@scheme";req "content-digest""#);
+        let digest = content_digest(b"");
         assert_eq!(
             of_response(&covered, PARAMS, b"").unwrap(),
             format!(
@@ -325,8 +337,8 @@ mod tests {
                  \"@method\";req: POST\n\
                  \"@target-uri\";req: https://a.example/x?y=1\n\
                  \"@authority\";req: a.example\n\
-                 \"content-digest\";req: digest\n\
-                 \"signature\";req: signature\n\
+                 \"content-digest\";req: {digest}\n\
+                 \"signature\";req: sig1=:AQ==:\n\
                  \"@query\";req: ?y=1\n\
                  \"@scheme\";req: https\n\
                  \"content-digest\": answer\n\
@@ -545,6 +557,7 @@ mod tests {
         assert_eq!(check(599, "x-a"), None);
         assert_eq!(check(600, "x-a"), Some(Reason::Canonicalize));
         assert_eq!(check(200, "signature"), Some(Reason::UnsignedRequest));
+        assert_eq!(check(200, "signature-input"), Some(Reason::Malformed));
         // Only a digest that the request carries is required.
         let covered = RESPONSE.replace("\"content-digest\";req ", "");
         let mut request = request("https://a.example/");

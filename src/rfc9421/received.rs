@@ -37,19 +37,7 @@ impl ReceivedSignature {
     /// Read the only signature of a message, or the one with `label`. Other
     /// labels are ignored only when `label` is given.
     pub fn parse(headers: &HeaderMap, label: Option<&str>) -> Result<Self, Rejection> {
-        check_section(headers)?;
-        let missing = || Rejection::new(Reason::Malformed, "the message has no signature");
-        let input = one_line(headers, SIGNATURE_INPUT)?.ok_or_else(missing)?;
-        let signature = one_line(headers, SIGNATURE)?.ok_or_else(missing)?;
-        for name in [CONTENT_DIGEST, X_SAGE_DID] {
-            one_line(headers, name)?;
-        }
-        if input.len() > MAX_SIGNATURE_FIELD || signature.len() > MAX_SIGNATURE_FIELD {
-            return Err(Rejection::new(
-                Reason::TooLarge,
-                "a signature field is over 8 KiB",
-            ));
-        }
+        let (input, signature) = signature_fields(headers)?;
         let input = select(input, label)?;
         let signature = select(signature, label)?;
         if input.key != signature.key {
@@ -64,7 +52,7 @@ impl ReceivedSignature {
 
     /// Read the signature input that a signer wrote.
     pub(super) fn from_input(input: &str) -> Result<Self, Rejection> {
-        Self::from_member(select(input, None)?, Vec::new())
+        Self::from_member(select(parse_dictionary(input)?, None)?, Vec::new())
     }
 
     fn from_member(input: Member, signature: Vec<u8>) -> Result<Self, Rejection> {
@@ -147,6 +135,29 @@ impl ReceivedSignature {
     }
 }
 
+/// The members of `Signature-Input` and of `Signature`, by the rules that hold
+/// for every signed message before a label is chosen: the limits on sizes, one
+/// line for each of these fields, `Content-Digest` and `X-SAGE-DID`, and the
+/// syntax.
+pub(super) fn signature_fields(
+    headers: &HeaderMap,
+) -> Result<(Vec<Member>, Vec<Member>), Rejection> {
+    check_section(headers)?;
+    let missing = || Rejection::new(Reason::Malformed, "the message has no signature");
+    let input = one_line(headers, SIGNATURE_INPUT)?.ok_or_else(missing)?;
+    let signature = one_line(headers, SIGNATURE)?.ok_or_else(missing)?;
+    for name in [CONTENT_DIGEST, X_SAGE_DID] {
+        one_line(headers, name)?;
+    }
+    if input.len() > MAX_SIGNATURE_FIELD || signature.len() > MAX_SIGNATURE_FIELD {
+        return Err(Rejection::new(
+            Reason::TooLarge,
+            "a signature field is over 8 KiB",
+        ));
+    }
+    Ok((parse_dictionary(input)?, parse_dictionary(signature)?))
+}
+
 /// The size of the field lines, `name: value` and a line end each.
 fn check_section(headers: &HeaderMap) -> Result<(), Rejection> {
     let size: usize = headers
@@ -183,8 +194,7 @@ pub(super) fn one_line<'a>(
 }
 
 /// The one member of a signature field, or the one with `label`.
-fn select(field: &str, label: Option<&str>) -> Result<Member, Rejection> {
-    let mut members = parse_dictionary(field)?;
+fn select(mut members: Vec<Member>, label: Option<&str>) -> Result<Member, Rejection> {
     if let Some(label) = label {
         members.retain(|member| member.key == label);
     }

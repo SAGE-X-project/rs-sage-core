@@ -242,7 +242,8 @@ impl HttpVerifier {
     /// `request` is the request as it was sent, with its signature and its body,
     /// and `body` the whole body of the response as transferred. A request that
     /// had a body but no `Content-Digest` is refused: nothing binds the
-    /// response to that body. Do not use a response that is refused or not
+    /// response to that body. So is one that is not signed, that has two lines of
+    /// a signature field, or whose body does not match its digest. Do not use a response that is refused or not
     /// signed. No nonce is reserved: the response covers the signature of the
     /// request.
     pub fn verify_response<B, R: AsRef<[u8]>>(

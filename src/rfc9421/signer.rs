@@ -5,6 +5,7 @@ use crate::crypto::{KeyPair, KeyType, Signer as CryptoSigner};
 use crate::error::{Error, Result};
 use crate::rejection::Rejection;
 use crate::rfc9421::base::{request_base, response_base, RequestParts, ResponseParts};
+use crate::rfc9421::digest::check_size;
 use crate::rfc9421::fields::Bare;
 use crate::rfc9421::received::{one_line, CONTENT_DIGEST, SIGNATURE, SIGNATURE_INPUT};
 use crate::rfc9421::{
@@ -72,8 +73,8 @@ pub fn algorithm_for(key_type: KeyType) -> SignatureAlgorithm {
 /// It signs only what a verifier of the profile accepts, and returns
 /// [`Error::InvalidInput`] for anything else: a message that has a signature, a
 /// `Content-Digest` or an `X-SAGE-DID` that is not the right one, an authority
-/// that is not in its normal form, or a response to a request without a
-/// signature.
+/// that is not in its normal form, a body over 16 MiB, or a response to a request
+/// that is not signed or whose body does not match its `Content-Digest`.
 pub struct HttpSigner {
     keypair: KeyPair,
     key_id: String,
@@ -181,6 +182,10 @@ impl HttpSigner {
     /// Sign a response bound to the signed request it answers, with the
     /// reference responder's component set. `request` has the body that was
     /// received, and a `Content-Digest` when that is not empty.
+    ///
+    /// Verify the request first: this checks the form of its signature fields
+    /// and that its body matches `Content-Digest`, but has no key to check its
+    /// signature.
     pub fn sign_response<B, R: AsRef<[u8]>>(
         &self,
         response: Response<B>,
@@ -193,7 +198,8 @@ impl HttpSigner {
         self.sign_response_with(response, request, body, &components, &params)
     }
 
-    /// Sign a response with explicit components and parameters.
+    /// Sign a response with explicit components and parameters. Verify the
+    /// request first, as for [`HttpSigner::sign_response`].
     pub fn sign_response_with<B, R: AsRef<[u8]>>(
         &self,
         mut response: Response<B>,
@@ -279,6 +285,7 @@ fn read_input(input: &str) -> Result<ReceivedSignature> {
 
 /// Set `Content-Digest` for a body, in a message without a signature.
 fn prepare(headers: &mut HeaderMap, body: &[u8]) -> Result<()> {
+    check_size(body).map_err(refuse)?;
     if headers.contains_key(SIGNATURE_INPUT) || headers.contains_key(SIGNATURE) {
         return Err(Error::InvalidInput(
             "the message already has a signature".into(),
@@ -300,7 +307,9 @@ fn prepare(headers: &mut HeaderMap, body: &[u8]) -> Result<()> {
 fn insert(headers: &mut HeaderMap, name: &'static str, value: &str) -> Result<()> {
     let value = HeaderValue::from_str(value)
         .map_err(|_| Error::InvalidInput(format!("{name} is not a header value")))?;
-    headers.insert(name, value);
+    headers
+        .try_insert(name, value)
+        .map_err(|_| Error::InvalidInput("the message has too many header fields".into()))?;
     Ok(())
 }
 
@@ -351,6 +360,49 @@ mod tests {
                 "sig1=(\"@method\" \"@target-uri\" \"@authority\" \"x-sage-did\" \"date\");";
             assert!(input(signed.headers()).starts_with(start));
             assert!(!signed.headers().contains_key(CONTENT_DIGEST));
+        }
+    }
+
+    /// A `HeaderMap` holds a limited number of fields.
+    #[test]
+    fn a_message_without_room_for_the_signature_is_not_signed() {
+        let signer = signer(KeyType::Ed25519);
+        let asked = signer.sign_request(request(&[]), Some(b"{}")).unwrap();
+        let mut headers = HeaderMap::new();
+        for i in 0.. {
+            let name = http::HeaderName::try_from(format!("x-{i}")).unwrap();
+            if headers
+                .try_insert(name, HeaderValue::from_static("1"))
+                .is_err()
+            {
+                break;
+            }
+        }
+        let mut full = request(&[]);
+        *full.headers_mut() = headers.clone();
+        let mut answer = Response::new(());
+        *answer.headers_mut() = headers;
+        for body in [None, Some(&b"{}"[..])] {
+            let request = signer.sign_request(full.clone(), body).map(|_| ());
+            let response = signer.sign_response(answer.clone(), &asked, body);
+            for signed in [request, response.map(|_| ())] {
+                let error = signed.unwrap_err().to_string();
+                assert!(error.ends_with("too many header fields"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_over_the_limit_is_not_signed() {
+        let signer = signer(KeyType::Ed25519);
+        let asked = signer.sign_request(request(&[]), Some(b"{}")).unwrap();
+        let limit = 16 * 1024 * 1024;
+        let body = vec![b'a'; limit + 1];
+        for (body, signed) in [(&body[..limit], true), (&body, false)] {
+            let result = signer.sign_request(request(&[]), Some(body));
+            assert_eq!(result.is_ok(), signed);
+            let result = signer.sign_response(Response::new(()), &asked, Some(body));
+            assert_eq!(result.is_ok(), signed);
         }
     }
 

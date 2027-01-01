@@ -3,6 +3,7 @@
 
 mod host;
 mod replay;
+mod response;
 
 use host::*;
 use http::HeaderValue;
