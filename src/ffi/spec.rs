@@ -1,6 +1,5 @@
 //! FFI functions for the remaining sage-spec surfaces: JCS canonicalisation,
-//! `did:sage` validation, key proof of possession, agent card verification
-//! and session records.
+//! `did:sage` validation, key proof of possession and session records.
 //!
 //! Output buffers follow the library convention: the caller passes a buffer
 //! and its capacity in the in/out length; on a too-small buffer the required
@@ -8,29 +7,30 @@
 // Stable C surface keeps the legacy functions; deprecated items are used on purpose.
 #![allow(deprecated)]
 
+use super::http::{bytes_at, bytes_of, c_str};
 use super::*;
+use crate::bindings;
 use crate::session::{SecureSession, Session, SessionConfig};
-use std::ffi::CStr;
 
 /// Opaque handle for a session
 pub struct SageSession {
     inner: SecureSession,
 }
 
-unsafe fn write_out(data: &[u8], out: *mut c_uchar, out_len: *mut size_t) -> SageResult {
+pub(super) unsafe fn write_out(data: &[u8], out: *mut c_uchar, out_len: *mut size_t) -> SageResult {
     if out_len.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
     if out.is_null() || *out_len < data.len() {
         *out_len = data.len();
-        return fail_with(SageErrorCode::InvalidInput, "output buffer too small");
+        return too_small();
     }
     ptr::copy_nonoverlapping(data.as_ptr(), out, data.len());
     *out_len = data.len();
     SageErrorCode::Success.into()
 }
 
-unsafe fn input<'a>(p: *const c_uchar, len: size_t) -> &'a [u8] {
+pub(super) unsafe fn input<'a>(p: *const c_uchar, len: size_t) -> &'a [u8] {
     if p.is_null() || len == 0 {
         &[]
     } else {
@@ -38,7 +38,12 @@ unsafe fn input<'a>(p: *const c_uchar, len: size_t) -> &'a [u8] {
     }
 }
 
-/// Canonicalise JSON (RFC 8785).
+/// Whether a buffer has a length but no address.
+fn is_missing(p: *const c_uchar, len: size_t) -> bool {
+    p.is_null() && len != 0
+}
+
+/// Canonicalise JSON (RFC 8785). Nesting deeper than 128 levels is refused.
 ///
 /// # Safety
 /// `input` must point to `input_len` bytes; `out`/`out_len` follow the buffer convention.
@@ -55,19 +60,73 @@ pub unsafe extern "C" fn sage_jcs_canonicalize(
     }
 }
 
-/// Whether `did` is a well-formed `did:sage:<chain>:<identifier>`.
+/// The canonical bytes of received signed JSON without its top-level member
+/// `signature_member`, which holds the signature and must be present: the
+/// bytes that the signature is over.
+///
+/// It reads the JSON by the rules for signed JSON (sage-spec 02 §2): at most 64
+/// KiB, 16 levels and 256 members or elements, no numbers, and no two names
+/// that differ only in case. Other JSON gives `VerificationFailed`, with the
+/// reason in `sage_last_error`. Pass the bytes as they were received. A buffer
+/// of `input_len` bytes is large enough. Agent cards have `sage_card_check`.
+///
+/// # Safety
+/// `input_ptr` must point to `input_len` bytes; `signature_member` must be a
+/// NUL-terminated string; buffer convention for `out`.
+#[no_mangle]
+pub unsafe extern "C" fn sage_jcs_canonicalize_signed(
+    input_ptr: *const c_uchar,
+    input_len: size_t,
+    signature_member: *const c_char,
+    out: *mut c_uchar,
+    out_len: *mut size_t,
+) -> SageResult {
+    let Some(member) = c_str(signature_member) else {
+        return fail_with(
+            SageErrorCode::InvalidInput,
+            "signature_member is not a valid string",
+        );
+    };
+    let json = match bytes_at(input_ptr, input_len, "the JSON") {
+        Ok(json) => json,
+        Err(e) => return fail(e),
+    };
+    match bindings::signed_bytes(json, member) {
+        Ok(canonical) => write_out(&canonical, out, out_len),
+        Err(e) => fail(e.into()),
+    }
+}
+
+/// The canonical form of a DID, without NUL. Look a DID up in the registry and
+/// compare it in this form: `did:sage:eth:0xabc` is `did:sage:ethereum:0xabc`.
+/// It has at most 261 bytes. Other text gives `VerificationFailed`.
+///
+/// # Safety
+/// `did` must be a NUL-terminated string; buffer convention for `out`.
+#[no_mangle]
+pub unsafe extern "C" fn sage_did_canonical(
+    did: *const c_char,
+    out: *mut c_uchar,
+    out_len: *mut size_t,
+) -> SageResult {
+    match bytes_of(did, "did").and_then(|did| Ok(bindings::received_did(did)?)) {
+        Ok(did) => write_out(did.to_string().as_bytes(), out, out_len),
+        Err(e) => fail(e),
+    }
+}
+
+/// Whether `did` is a well-formed `did:sage:<chain>:<identifier>` of at most
+/// 256 bytes: non-empty segments of letters, digits, `-`, `.`, `_` and `~`,
+/// separated by `:`. A DID with a fragment is refused. Other text gives
+/// `VerificationFailed`.
 ///
 /// # Safety
 /// `did` must be a NUL-terminated string.
 #[no_mangle]
 pub unsafe extern "C" fn sage_did_validate(did: *const c_char) -> SageResult {
-    if did.is_null() {
-        return SageErrorCode::InvalidInput.into();
-    }
-    match CStr::from_ptr(did).to_str().ok().map(crate::did::parse_did) {
-        Some(Ok(_)) => SageErrorCode::Success.into(),
-        Some(Err(e)) => fail(e),
-        None => fail_with(SageErrorCode::InvalidInput, "did is not valid UTF-8"),
+    match bytes_of(did, "did").and_then(|did| Ok(bindings::received_did(did)?)) {
+        Ok(_) => SageErrorCode::Success.into(),
+        Err(e) => fail(e),
     }
 }
 
@@ -84,9 +143,9 @@ pub unsafe extern "C" fn sage_key_pop_generate(
     out_len: *mut size_t,
 ) -> SageResult {
     if keypair.is_null() || did.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
-    let Ok(did) = CStr::from_ptr(did).to_str() else {
+    let Some(did) = c_str(did) else {
         return fail_with(SageErrorCode::InvalidInput, "did is not valid UTF-8");
     };
     match crate::did::generate_key_pop(did, &(*keypair).inner) {
@@ -95,7 +154,9 @@ pub unsafe extern "C" fn sage_key_pop_generate(
     }
 }
 
-/// Verify a key proof of possession.
+/// Verify a key proof of possession: 64 bytes for Ed25519, 65 bytes
+/// `r || s || v` for secp256k1. `did` and `key_data` are exactly as stored. A
+/// proof that is not valid, for whatever reason, gives `VerificationFailed`.
 ///
 /// # Safety
 /// `key_data` and `proof` must point to their lengths; `did` NUL-terminated.
@@ -108,45 +169,15 @@ pub unsafe extern "C" fn sage_key_pop_verify(
     proof: *const c_uchar,
     proof_len: size_t,
 ) -> SageResult {
-    if did.is_null() {
-        return SageErrorCode::InvalidInput.into();
-    }
-    let Ok(did) = CStr::from_ptr(did).to_str() else {
-        return fail_with(SageErrorCode::InvalidInput, "did is not valid UTF-8");
+    let check = || {
+        let did = bytes_of(did, "did")?;
+        let key = bytes_at(key_data, key_len, "key_data")?;
+        let proof = bytes_at(proof, proof_len, "proof")?;
+        bindings::check_key_pop(did, key_type.into(), key, proof).map_err(Error::from)
     };
-    match crate::did::verify_key_pop(
-        did,
-        key_type.into(),
-        input(key_data, key_len),
-        input(proof, proof_len),
-    ) {
+    match check() {
         Ok(()) => SageErrorCode::Success.into(),
-        Err(e) => {
-            let msg = format!("{e}");
-            fail_with(SageErrorCode::VerificationFailed, &msg)
-        }
-    }
-}
-
-/// Parse an A2A agent card and verify its proof.
-///
-/// # Safety
-/// `json` must point to `json_len` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn sage_a2a_card_verify(
-    json: *const c_uchar,
-    json_len: size_t,
-) -> SageResult {
-    let card = match crate::did::A2AAgentCard::from_json(input(json, json_len)) {
-        Ok(c) => c,
-        Err(e) => return fail(e),
-    };
-    match card.verify_proof() {
-        Ok(()) => SageErrorCode::Success.into(),
-        Err(e) => {
-            let msg = format!("{e}");
-            fail_with(SageErrorCode::VerificationFailed, &msg)
-        }
+        Err(e) => fail(e),
     }
 }
 
@@ -162,10 +193,7 @@ pub unsafe extern "C" fn sage_session_id_from_seed(
     out: *mut c_uchar,
     out_len: *mut size_t,
 ) -> SageResult {
-    let Some(label) = (!label.is_null())
-        .then(|| CStr::from_ptr(label).to_str().ok())
-        .flatten()
-    else {
+    let Some(label) = c_str(label) else {
         return fail_with(SageErrorCode::InvalidInput, "label is not a valid string");
     };
     match crate::session::compute_session_id(input(seed, seed_len), label) {
@@ -190,9 +218,9 @@ pub unsafe extern "C" fn sage_session_new(
     out: *mut *mut SageSession,
 ) -> SageResult {
     if session_id.is_null() || out.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
-    let Ok(id) = CStr::from_ptr(session_id).to_str() else {
+    let Some(id) = c_str(session_id) else {
         return fail_with(SageErrorCode::InvalidInput, "session_id is not valid UTF-8");
     };
     let config = SessionConfig {
@@ -203,7 +231,8 @@ pub unsafe extern "C" fn sage_session_new(
     let result = match role {
         1 => SecureSession::with_role(id.to_string(), input(seed, seed_len), true, config),
         0 => SecureSession::with_role(id.to_string(), input(seed, seed_len), false, config),
-        _ => SecureSession::new(id.to_string(), input(seed, seed_len), config),
+        -1 => SecureSession::new(id.to_string(), input(seed, seed_len), config),
+        _ => return fail_with(SageErrorCode::InvalidInput, "role is not 1, 0 or -1"),
     };
     match result {
         Ok(s) => {
@@ -225,7 +254,8 @@ pub unsafe extern "C" fn sage_session_free(session: *mut SageSession) {
     }
 }
 
-/// Encrypt a record (outbound direction for role sessions). `aad` may be NULL.
+/// Encrypt a record (outbound direction for role sessions). `aad` may be NULL
+/// when `aad_len` is 0.
 ///
 /// # Safety
 /// Pointers must be valid; buffer convention for `out`.
@@ -240,7 +270,10 @@ pub unsafe extern "C" fn sage_session_encrypt(
     out_len: *mut size_t,
 ) -> SageResult {
     if session.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
+    }
+    if is_missing(plaintext, plaintext_len) || is_missing(aad, aad_len) {
+        return fail_with(SageErrorCode::InvalidInput, "plaintext or aad is NULL");
     }
     let s = &(*session).inner;
     let result = if s.is_initiator().is_some() {
@@ -254,7 +287,10 @@ pub unsafe extern "C" fn sage_session_encrypt(
     }
 }
 
-/// Decrypt a record (inbound direction for role sessions). `aad` may be NULL.
+/// Decrypt a record (inbound direction for role sessions). `aad` may be NULL
+/// when `aad_len` is 0. A record that does not open gives `VerificationFailed`.
+/// Pass a buffer of `record_len` bytes, which is large enough: a record is
+/// opened once, also when its text does not fit.
 ///
 /// # Safety
 /// Pointers must be valid; buffer convention for `out`.
@@ -269,7 +305,10 @@ pub unsafe extern "C" fn sage_session_decrypt(
     out_len: *mut size_t,
 ) -> SageResult {
     if session.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
+    }
+    if is_missing(record, record_len) || is_missing(aad, aad_len) {
+        return fail_with(SageErrorCode::InvalidInput, "record or aad is NULL");
     }
     let s = &(*session).inner;
     let result = if s.is_initiator().is_some() {
@@ -279,10 +318,10 @@ pub unsafe extern "C" fn sage_session_decrypt(
     };
     match result {
         Ok(r) => write_out(&r, out, out_len),
-        Err(e) => {
-            let msg = format!("{e}");
-            fail_with(SageErrorCode::VerificationFailed, &msg)
-        }
+        Err(e) => match bindings::unopened(e) {
+            refused @ Error::Rejected(_) => fail(refused),
+            e => fail_with(SageErrorCode::VerificationFailed, &e.to_string()),
+        },
     }
 }
 
@@ -302,6 +341,125 @@ pub unsafe extern "C" fn sage_session_message_count(session: *const SageSession)
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn jcs_nesting_is_limited_to_128() {
+        for (depth, expected) in [
+            (128, SageErrorCode::Success),
+            (129, SageErrorCode::InvalidInput),
+            (100_000, SageErrorCode::InvalidInput),
+        ] {
+            let json = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+            let mut out = vec![0u8; json.len()];
+            let mut len = out.len();
+            let result = unsafe {
+                sage_jcs_canonicalize(json.as_ptr(), json.len(), out.as_mut_ptr(), &mut len)
+            };
+            assert_eq!(result, SageResult::from(expected), "depth {depth}");
+        }
+    }
+
+    #[test]
+    fn session_inputs_with_a_length_must_not_be_null() {
+        let id = CString::new("sid").unwrap();
+        let (seed, text, null) = ([7u8; 32], b"text", ptr::null());
+        unsafe {
+            let mut a = ptr::null_mut();
+            let mut b = ptr::null_mut();
+            for (role, session) in [(1, &mut a), (0, &mut b)] {
+                assert_eq!(
+                    sage_session_new(id.as_ptr(), seed.as_ptr(), 32, role, 256, session),
+                    0
+                );
+            }
+            let mut record = [0u8; 64];
+            for (plaintext, aad, aad_len, expected) in [
+                (null, null, 0, SageErrorCode::InvalidInput),
+                (text.as_ptr(), null, 4, SageErrorCode::InvalidInput),
+                (text.as_ptr(), null, 0, SageErrorCode::Success),
+            ] {
+                let mut len = record.len();
+                let out = record.as_mut_ptr();
+                assert_eq!(
+                    sage_session_encrypt(a, plaintext, 4, aad, aad_len, out, &mut len),
+                    SageResult::from(expected)
+                );
+            }
+            // The last call wrote a record without AAD.
+            let record_len = 8 + 12 + 4 + 16;
+            let mut plain = [0u8; 16];
+            for (aad_len, expected) in [
+                (4, SageErrorCode::InvalidInput),
+                (0, SageErrorCode::Success),
+            ] {
+                let mut len = plain.len();
+                let out = plain.as_mut_ptr();
+                let record = record.as_ptr();
+                assert_eq!(
+                    sage_session_decrypt(b, record, record_len, null, aad_len, out, &mut len),
+                    SageResult::from(expected)
+                );
+            }
+            sage_session_free(a);
+            sage_session_free(b);
+        }
+    }
+
+    #[test]
+    fn a_session_has_a_role_that_is_known() {
+        let (id, seed) = (CString::new("sid").unwrap(), [7u8; 32]);
+        for (role, known) in [(1, true), (0, true), (-1, true), (2, false), (-2, false)] {
+            let mut session = ptr::null_mut();
+            let result = unsafe {
+                sage_session_new(id.as_ptr(), seed.as_ptr(), 32, role, 256, &mut session)
+            };
+            assert_eq!(result == 0, known, "{role}");
+            assert_eq!(session.is_null(), !known, "{role}");
+            unsafe { sage_session_free(session) };
+        }
+    }
+
+    #[test]
+    fn signed_json_is_read_by_the_rules_for_signed_json() {
+        let canonical = |json: &str, member: *const c_char| {
+            let mut out = [0u8; 64];
+            let mut len = out.len();
+            let (input, size) = (json.as_ptr(), json.len());
+            let out_ptr = out.as_mut_ptr();
+            let result =
+                unsafe { sage_jcs_canonicalize_signed(input, size, member, out_ptr, &mut len) };
+            (result == 0).then(|| String::from_utf8(out[..len].to_vec()).unwrap())
+        };
+        let member = c"proof".as_ptr();
+        let signed = canonical(r#"{"b":"1","proof":{"x":"y"},"a":{"proof":"z"}}"#, member);
+        assert_eq!(signed.unwrap(), r#"{"a":{"proof":"z"},"b":"1"}"#);
+        for json in [
+            "",
+            "[]",
+            r#"{"a":"1"}"#,
+            r#"{"a":1,"proof":"x"}"#,
+            r#"{"a":"1","A":"2","proof":"x"}"#,
+            r#"{"proof":"x","proof":"x"}"#,
+        ] {
+            assert_eq!(canonical(json, member), None, "{json}");
+        }
+        assert_eq!(canonical(r#"{"proof":"x"}"#, ptr::null()), None);
+    }
+
+    #[test]
+    fn a_did_has_one_canonical_form() {
+        let canonical = |did: *const c_char| {
+            let mut out = [0u8; 64];
+            let mut len = out.len();
+            let result = unsafe { sage_did_canonical(did, out.as_mut_ptr(), &mut len) };
+            (result == 0).then(|| String::from_utf8(out[..len].to_vec()).unwrap())
+        };
+        let want = Some("did:sage:ethereum:0xabc".to_string());
+        assert_eq!(canonical(c"did:sage:ETH:0xabc".as_ptr()), want);
+        assert_eq!(canonical(c"did:sage:eth:0xabc#key-1".as_ptr()), None);
+        assert_eq!(canonical(c"did:web:x".as_ptr()), None);
+        assert_eq!(canonical(ptr::null()), None);
+    }
 
     #[test]
     fn jcs_and_did_and_session_roundtrip() {

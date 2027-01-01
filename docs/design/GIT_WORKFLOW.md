@@ -1,5 +1,9 @@
 # Git Workflow Guide - rs-sage-core Refactoring
 
+> **기록 문서.** 2025년 1월의 설계안이다. 여기에 나오는 `core` 모듈(`Message`, `MessageBuilder`,
+> `VerificationService`)은 0.4.0에서 없어졌다. HTTP 메시지는 `rfc9421::HttpSigner`로 서명하고
+> `rfc9421::HttpVerifier`로 검증한다.
+
 > **브랜치 전략 및 PR 워크플로우**
 
 ## 🌳 브랜치 구조

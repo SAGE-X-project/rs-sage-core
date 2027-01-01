@@ -33,7 +33,7 @@ pub(crate) unsafe fn string_to_c(s: &str) -> *mut c_char {
 #[no_mangle]
 pub unsafe extern "C" fn sage_generate_nonce(out_nonce: *mut c_uchar, len: size_t) -> SageResult {
     if out_nonce.is_null() || len == 0 {
-        return SageErrorCode::InvalidInput.into();
+        return fail_with(SageErrorCode::InvalidInput, "there is no room for a nonce");
     }
 
     use rand::Rng;

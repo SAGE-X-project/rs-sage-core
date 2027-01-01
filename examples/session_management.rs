@@ -13,7 +13,7 @@
 
 use sage_crypto_core::session::{Session, SessionManager, SessionManagerConfig};
 use sage_crypto_core::Result;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -134,8 +134,13 @@ async fn main() -> Result<()> {
     if let Some(session) = manager.get_session(&sid_alice) {
         println!("   Alice's session status:");
         println!("     - Expired: {}", session.is_expired());
-        println!("     - Created: {}", session.get_created_at());
-        println!("     - Last used: {}", session.get_last_used_at());
+        // The clock can have been set back since then.
+        let ago = |time: SystemTime| time.elapsed().unwrap_or_default();
+        println!("     - Created: {:?} ago", ago(session.get_created_at()));
+        println!(
+            "     - Last used: {:?} ago",
+            ago(session.get_last_used_at())
+        );
     }
     println!();
 

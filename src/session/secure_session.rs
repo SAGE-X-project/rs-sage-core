@@ -13,19 +13,20 @@
 // The legacy session implementation; deprecated items are used on purpose.
 #![allow(deprecated)]
 
+use crate::clock;
 use crate::error::{Error, Result};
 use crate::session::types::*;
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Key, Nonce,
 };
-use chrono::{DateTime, Utc};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use rand::TryRng;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::sync::{Mutex, RwLock};
+use std::time::SystemTime;
 use zeroize::Zeroizing;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -135,8 +136,8 @@ pub struct SecureSession {
     keys: Keys,
     initiator: Option<bool>,
     config: SessionConfig,
-    created_at: DateTime<Utc>,
-    last_used_at: RwLock<DateTime<Utc>>,
+    created_at: SystemTime,
+    last_used_at: RwLock<SystemTime>,
     status: RwLock<SessionStatus>,
     message_count: Mutex<usize>,
     send_seq: Mutex<u64>,
@@ -223,7 +224,7 @@ impl SecureSession {
                 keys.in_sign = Some(key32(c2s_sign));
             }
         }
-        let now = Utc::now();
+        let now = clock::system_time();
         Ok(Self {
             id: session_id,
             keys,
@@ -307,7 +308,7 @@ impl SecureSession {
     }
 
     fn touch(&self) {
-        *self.last_used_at.write().unwrap() = Utc::now();
+        *self.last_used_at.write().unwrap() = clock::system_time();
     }
 
     fn seal(
@@ -456,10 +457,10 @@ impl Session for SecureSession {
     fn get_id(&self) -> &str {
         &self.id
     }
-    fn get_created_at(&self) -> DateTime<Utc> {
+    fn get_created_at(&self) -> SystemTime {
         self.created_at
     }
-    fn get_last_used_at(&self) -> DateTime<Utc> {
+    fn get_last_used_at(&self) -> SystemTime {
         *self.last_used_at.read().unwrap()
     }
     fn get_status(&self) -> SessionStatus {
@@ -470,9 +471,11 @@ impl Session for SecureSession {
         if status != SessionStatus::Active {
             return true;
         }
-        let now = Utc::now();
-        let expired = now - self.created_at > self.config.max_age
-            || now - self.get_last_used_at() > self.config.idle_timeout;
+        let now = clock::system_time();
+        // A session is not older after the clock was set back.
+        let age = |time: SystemTime| now.duration_since(time).unwrap_or_default();
+        let expired = age(self.created_at) > self.config.max_age
+            || age(self.get_last_used_at()) > self.config.idle_timeout;
         if expired {
             *self.status.write().unwrap() = SessionStatus::Expired;
         }
@@ -528,6 +531,7 @@ impl std::fmt::Debug for SecureSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn seed() -> Vec<u8> {
         vec![0x42; 32]
@@ -643,5 +647,30 @@ mod tests {
         s.encrypt(b"2").unwrap();
         assert!(s.encrypt(b"3").is_err());
         assert!(s.is_expired());
+    }
+
+    #[test]
+    fn a_session_expires_by_age_and_by_idle_time() {
+        let seconds = Duration::from_secs;
+        // The limits of the configuration are 3600 and 600 seconds.
+        for (age, idle, expired) in [
+            (0, 0, false),
+            (3590, 590, false),
+            (3610, 0, true),
+            (700, 610, true),
+        ] {
+            let mut s =
+                SecureSession::new("sid".into(), &seed(), SessionConfig::default()).unwrap();
+            let now = SystemTime::now();
+            s.created_at = now - seconds(age);
+            s.last_used_at = RwLock::new(now - seconds(idle));
+            assert_eq!(s.is_expired(), expired, "{age} {idle}");
+            assert_eq!(s.get_created_at(), now - seconds(age));
+            assert_eq!(s.get_last_used_at(), now - seconds(idle));
+        }
+        let mut s = SecureSession::new("sid".into(), &seed(), SessionConfig::default()).unwrap();
+        s.created_at = SystemTime::now() + seconds(5000);
+        s.last_used_at = RwLock::new(s.created_at);
+        assert!(!s.is_expired(), "the clock was set back");
     }
 }

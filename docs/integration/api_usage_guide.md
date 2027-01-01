@@ -303,8 +303,8 @@ if let Some(session) = manager.get_by_key_id("alice-key-1") {
 // Check session status
 if let Some(session) = manager.get_session(&session_id) {
     println!("Expired: {}", session.is_expired());
-    println!("Created: {}", session.get_created_at());
-    println!("Last used: {}", session.get_last_used_at());
+    println!("Created: {:?} ago", session.get_created_at().elapsed()?);
+    println!("Last used: {:?} ago", session.get_last_used_at().elapsed()?);
 }
 
 // Clean up expired sessions

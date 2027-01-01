@@ -34,13 +34,14 @@ fn p256_rfc6979_sample_preserves_public_keys_and_low_s_signatures() {
     assert_eq!(core.public_key_bytes(), public);
     assert_eq!(pair.sign(b"sample").unwrap(), expected);
     assert_eq!(core.sign(b"sample").unwrap().to_bytes(), expected);
-    for bytes in [&expected, &published] {
-        pair.verify(b"sample", bytes).unwrap();
-        let signature = Signature::from_bytes(KeyType::P256, bytes).unwrap();
-        core.verify(b"sample", &signature).unwrap();
-        assert!(pair.verify(b"different message", bytes).is_err());
-        assert!(core.verify(b"different message", &signature).is_err());
-    }
+    pair.verify(b"sample", &expected).unwrap();
+    let signature = Signature::from_bytes(KeyType::P256, &expected).unwrap();
+    core.verify(b"sample", &signature).unwrap();
+    assert!(pair.verify(b"different message", &expected).is_err());
+    assert!(core.verify(b"different message", &signature).is_err());
+    // The published form with the high S is not accepted.
+    assert!(pair.verify(b"sample", &published).is_err());
+    assert!(Signature::from_bytes(KeyType::P256, &published).is_err());
 }
 
 #[test]

@@ -38,4 +38,4 @@ If applicable, add a minimal code example to reproduce the issue:
 Add any other context about the problem here.
 
 **Security Note**
-If this bug involves security vulnerabilities, please do not create a public issue. Instead, please report it privately to security@sage-project.io.
+If this bug involves security vulnerabilities, please do not create a public issue. Instead, please report it privately as [SECURITY.md](https://github.com/SAGE-X-project/rs-sage-core/blob/main/SECURITY.md) describes.

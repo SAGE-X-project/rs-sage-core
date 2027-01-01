@@ -1,5 +1,9 @@
 # rs-sage-core 상세 구현 계획서
 
+> **기록 문서.** 2025년 1월의 설계안이다. 여기에 나오는 `core` 모듈(`Message`, `MessageBuilder`,
+> `VerificationService`)은 0.4.0에서 없어졌다. HTTP 메시지는 `rfc9421::HttpSigner`로 서명하고
+> `rfc9421::HttpVerifier`로 검증한다.
+
 > **목표**: sage/ Go 구현과 동일한 기능을 제공하는 Rust 기반 SAGE Core 라이브러리 구축
 
 ## 📋 전체 개요

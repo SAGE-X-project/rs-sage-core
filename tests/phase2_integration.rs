@@ -1,99 +1,127 @@
 //! Phase 2 Integration Tests
 //!
-//! Tests the complete integration of Phase 2 components:
-//! - Actual signature verification with HttpVerifier
-//! - DID module integration with verification
-//! - End-to-end flow: DID generation → signing → resolution → verification
+//! Tests the DID module with HTTP message signatures:
+//! DID generation → registration → signing → resolution → verification
 
-use sage_crypto_core::core::{MessageBuilder, VerificationOptions, VerificationService};
+use http::Request;
 use sage_crypto_core::crypto::{CryptoManager, MemoryKeyStorage};
 use sage_crypto_core::did::{
-    generate_did_from_pubkey, DIDDocument, DIDResolver, MemoryDIDResolver, VerificationMethod,
+    generate_did_from_pubkey, generate_key_pop, DIDDocument, DIDExt, DIDResolver, Did, KeyEntry,
+    MemoryDIDResolver, Record, RecordResolver, ResolvedRecord, VerificationMethod,
     VerificationReference,
 };
-use sage_crypto_core::{KeyPair, KeyType};
+use sage_crypto_core::rfc9421::{Expect, HttpSigner, HttpVerifier, VerifierSettings};
+use sage_crypto_core::{Clock, KeyPair, KeyType, Result, SystemClock};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use sage_crypto_core::did::DIDExt;
+/// A request with a body, signed under `keyid = did`.
+fn signed_request(keypair: &KeyPair, did: &str, body: &[u8]) -> Request<()> {
+    let request = Request::builder()
+        .method("POST")
+        .uri("https://agent.example/message")
+        .header("content-type", "application/json")
+        .header("x-sage-did", did)
+        .body(())
+        .unwrap();
+    HttpSigner::new(keypair.clone())
+        .with_key_id(did)
+        .sign_request(request, Some(body))
+        .unwrap()
+}
+
+/// The record of an agent with one key, as the registry would give it, and the
+/// time: an hour earlier when it is read for the first time.
+struct Host {
+    record: Record,
+    started: AtomicBool,
+}
+
+impl RecordResolver for Host {
+    fn resolve(&self, _: &Did) -> Result<ResolvedRecord> {
+        let read_at = SystemClock.now()?.as_secs() as i64;
+        Ok(ResolvedRecord {
+            record: self.record.clone(),
+            read_at,
+        })
+    }
+}
+
+impl Clock for Host {
+    fn now(&self) -> Result<Duration> {
+        let now = SystemClock.now()?;
+        let started = self.started.swap(true, Ordering::SeqCst);
+        Ok(now - Duration::from_secs(if started { 0 } else { 3600 }))
+    }
+}
+
+/// Verifies the request as one of `did`, whose record lists `keypair`.
+fn verifies(keypair: &KeyPair, did: &str, request: &Request<()>, body: &[u8]) -> bool {
+    let key_type = match keypair.key_type() {
+        KeyType::Secp256k1 => KeyEntry::SECP256K1,
+        _ => KeyEntry::ED25519,
+    };
+    let host = Arc::new(Host {
+        record: Record {
+            did: did.into(),
+            is_active: true,
+            keys: vec![KeyEntry {
+                key_type,
+                key_data: keypair.public_key_bytes(),
+                signature: generate_key_pop(did, keypair).unwrap(),
+                ..KeyEntry::default()
+            }],
+            ..Record::default()
+        },
+        started: AtomicBool::new(false),
+    });
+    let settings = VerifierSettings {
+        clock: host.clone(),
+        ..VerifierSettings::default()
+    };
+    let expect = Expect::from_signer(Did::parse(did).unwrap());
+    HttpVerifier::new(host, settings)
+        .unwrap()
+        .verify_request(request, body, &expect)
+        .is_ok()
+}
 
 /// Test end-to-end flow with DID integration
 #[test]
-fn test_end_to_end_with_did_ed25519() {
-    // 1. Generate keypair
-    let storage = Arc::new(MemoryKeyStorage::new());
-    let manager = CryptoManager::new(storage);
-    let keypair = manager.generate_keypair(KeyType::Ed25519).unwrap();
+fn test_end_to_end_with_did() {
+    for kind in [KeyType::Ed25519, KeyType::Secp256k1] {
+        // 1. Generate keypair
+        let storage = Arc::new(MemoryKeyStorage::new());
+        let manager = CryptoManager::new(storage);
+        let keypair = manager.generate_keypair(kind).unwrap();
 
-    // 2. Generate DID from public key
-    let did = generate_did_from_pubkey(keypair.public_key()).unwrap();
-    assert!(did.as_str().starts_with("did:sage:"));
+        // 2. Generate DID from public key
+        let did = generate_did_from_pubkey(keypair.public_key()).unwrap();
+        assert!(did.as_str().starts_with("did:sage:"));
 
-    // 3. Create DID Document with verification method
-    let mut did_doc = DIDDocument::new(did.clone());
-    let vm = VerificationMethod::from_public_key(&did, "key-1", keypair.public_key());
-    let vm_id = vm.id.clone();
-    did_doc.add_verification_method(vm);
-    did_doc.add_authentication(VerificationReference::Reference(vm_id));
+        // 3. Create DID Document with verification method
+        let mut did_doc = DIDDocument::new(did.clone());
+        let vm = VerificationMethod::from_public_key(&did, "key-1", keypair.public_key());
+        let vm_id = vm.id.clone();
+        did_doc.add_verification_method(vm);
+        did_doc.add_authentication(VerificationReference::Reference(vm_id));
 
-    // 4. Register DID Document in resolver
-    let resolver = MemoryDIDResolver::new();
-    resolver.register(did.clone(), did_doc).unwrap();
+        // 4. Register DID Document in resolver
+        let resolver = MemoryDIDResolver::new();
+        resolver.register(did.clone(), did_doc).unwrap();
 
-    // 5. Sign a message
-    let message = MessageBuilder::new()
-        .agent_did(did.as_str())
-        .body(b"Phase 2 integration test".to_vec())
-        .keypair(keypair.clone())
-        .build()
-        .expect("Failed to build signed message");
+        // 5. Sign a request
+        let body = b"Phase 2 integration test";
+        let request = signed_request(&keypair, did.as_str(), body);
 
-    // 6. Resolve DID Document
-    let resolution_result = resolver.resolve(&did).unwrap();
-    assert!(resolution_result.document.is_some());
+        // 6. Resolve DID Document
+        let resolution_result = resolver.resolve(&did).unwrap();
+        assert!(resolution_result.document.is_some());
 
-    // 7. Verify message signature
-    let service = VerificationService::new();
-    let options = VerificationOptions::default();
-    let result = service
-        .verify(&message, keypair.public_key(), &options)
-        .unwrap();
-
-    assert!(result.verified);
-    assert!(result.signature_valid);
-}
-
-/// Test end-to-end flow with Secp256k1
-#[test]
-fn test_end_to_end_with_did_secp256k1() {
-    let storage = Arc::new(MemoryKeyStorage::new());
-    let manager = CryptoManager::new(storage);
-    let keypair = manager.generate_keypair(KeyType::Secp256k1).unwrap();
-
-    let did = generate_did_from_pubkey(keypair.public_key()).unwrap();
-
-    let mut did_doc = DIDDocument::new(did.clone());
-    let vm = VerificationMethod::from_public_key(&did, "key-1", keypair.public_key());
-    did_doc.add_verification_method(vm);
-
-    let resolver = MemoryDIDResolver::new();
-    resolver.register(did.clone(), did_doc).unwrap();
-
-    let message = MessageBuilder::new()
-        .agent_did(did.as_str())
-        .body(b"Secp256k1 integration test".to_vec())
-        .keypair(keypair.clone())
-        .build()
-        .unwrap();
-
-    let service = VerificationService::new();
-    let options = VerificationOptions::default();
-    let result = service
-        .verify(&message, keypair.public_key(), &options)
-        .unwrap();
-
-    assert!(result.verified);
-    assert!(result.signature_valid);
-    assert_eq!(message.algorithm, "es256k");
+        // 7. Verify the request
+        assert!(verifies(&keypair, did.as_str(), &request, body));
+    }
 }
 
 /// Test chain-based DID with verification
@@ -124,60 +152,17 @@ fn test_chain_did_integration() {
 fn test_verification_failure_wrong_key() {
     let keypair1 = KeyPair::generate(KeyType::Ed25519).unwrap();
     let keypair2 = KeyPair::generate(KeyType::Ed25519).unwrap();
-
     let did = generate_did_from_pubkey(keypair1.public_key()).unwrap();
 
-    // Sign with keypair1
-    let message = MessageBuilder::new()
-        .agent_did(did.as_str())
-        .body(b"Test message".to_vec())
-        .keypair(keypair1)
-        .build()
-        .unwrap();
+    let request = signed_request(&keypair1, did.as_str(), b"Test message");
 
-    // Try to verify with keypair2 (should fail)
-    let service = VerificationService::new();
-    let options = VerificationOptions::default();
-    let result = service
-        .verify(&message, keypair2.public_key(), &options)
-        .unwrap();
-
-    assert!(!result.verified);
-    assert!(!result.signature_valid);
-}
-
-/// Test verification with timestamp and nonce checking
-#[test]
-fn test_verification_with_all_checks() {
-    let keypair = KeyPair::generate(KeyType::Ed25519).unwrap();
-    let did = generate_did_from_pubkey(keypair.public_key()).unwrap();
-
-    let now = chrono::Utc::now().timestamp();
-    let message = MessageBuilder::new()
-        .agent_did(did.as_str())
-        .timestamp(now)
-        .nonce("unique-nonce-12345")
-        .body(b"Test with checks".to_vec())
-        .keypair(keypair.clone())
-        .build()
-        .unwrap();
-
-    let service = VerificationService::new();
-    let options = VerificationOptions {
-        check_timestamp: true,
-        check_nonce: true,
-        max_age_secs: Some(3600),
-        ..Default::default()
-    };
-
-    let result = service
-        .verify(&message, keypair.public_key(), &options)
-        .unwrap();
-
-    assert!(result.verified);
-    assert!(result.signature_valid);
-    assert!(result.timestamp_valid);
-    assert!(result.nonce_valid);
+    assert!(verifies(&keypair1, did.as_str(), &request, b"Test message"));
+    assert!(!verifies(
+        &keypair2,
+        did.as_str(),
+        &request,
+        b"Test message"
+    ));
 }
 
 /// Test DID Document serialization and deserialization
@@ -216,7 +201,6 @@ fn test_multiple_agents_different_dids() {
     let storage = Arc::new(MemoryKeyStorage::new());
     let manager = CryptoManager::new(storage);
     let resolver = MemoryDIDResolver::new();
-    let service = VerificationService::new();
 
     // Create 3 different agents
     for i in 0..3 {
@@ -229,24 +213,10 @@ fn test_multiple_agents_different_dids() {
 
         resolver.register(did.clone(), did_doc).unwrap();
 
-        // Each agent signs a message
-        let message = MessageBuilder::new()
-            .agent_did(did.as_str())
-            .body(format!("Message from agent {i}").into_bytes())
-            .keypair(keypair.clone())
-            .build()
-            .unwrap();
-
-        // Verify each message
-        let result = service
-            .verify(
-                &message,
-                keypair.public_key(),
-                &VerificationOptions::default(),
-            )
-            .unwrap();
-
-        assert!(result.verified);
+        // Each agent signs a request, which verifies under its own DID
+        let body = format!("Message from agent {i}").into_bytes();
+        let request = signed_request(&keypair, did.as_str(), &body);
+        assert!(verifies(&keypair, did.as_str(), &request, &body));
     }
 
     // Verify all DIDs are registered

@@ -62,7 +62,7 @@ let keypair = KeyPair::generate(KeyType::Ed25519)?;
 ```c
 // C
 SageSignature* signature;
-sage_keypair_sign_string(keypair, "Hello, World!", &signature);
+sage_sign(keypair, (const uint8_t*)"Hello, World!", 13, &signature);
 ```
 
 ```javascript
@@ -72,7 +72,7 @@ const signature = keyPair.signString("Hello, World!");
 
 ```rust
 // Rust
-let signature = keypair.sign_string("Hello, World!")?;
+let signature = keypair.sign(b"Hello, World!")?;
 ```
 
 ### HTTP Signatures
@@ -85,13 +85,25 @@ SageHttpHeader added[3]; size_t added_len = 3;
 sage_http_signer_sign_request(signer, &request, added, &added_len);
 /* add `added` (content-digest, signature-input, signature) to the request */
 sage_http_headers_free(added, added_len);
+
+// A server: `record` is the registry record of `signer_did` as JSON
+SageHttpCheck check = {signer_did, now, 300, 60};
+SageResult result = sage_http_check_request(guard, &request, &check, &record);
+/* not SAGE_SUCCESS: answer 401 and log sage_last_error() locally */
 ```
 
 ```javascript
-// JavaScript (headers are JSON strings)
+// JavaScript (headers are a JSON array of [name, value] pairs)
 const signer = new WasmHttpSigner(keyPair);
 signer.setKeyId("did:sage:ethereum:0x...");
-const added = JSON.parse(signer.signRequest("POST", url, JSON.stringify(headers), body));
+// `body` is a Uint8Array; call free() on each object when you no longer use it
+const request = new WasmHttpRequest("POST", url, JSON.stringify(headers), body);
+const added = JSON.parse(signer.signRequest(request));
+
+// A server: `recordJson` is the registry record of `signerDid`
+const record = new WasmRecord(recordJson, readAt, 60);
+const check = new WasmHttpCheck(signerDid, now, 300, 60);
+checkRequest(guard, received, check, record); // throws; log error.reason locally
 ```
 
 ```rust
@@ -108,7 +120,7 @@ All APIs provide consistent error handling:
 ```c
 SageResult result = sage_keypair_generate(SAGE_KEY_TYPE_ED25519, &keypair);
 if (result != SAGE_SUCCESS) {
-    const char* error = sage_get_last_error();
+    const char* error = sage_last_error();
     // Handle error
 }
 ```
@@ -192,4 +204,3 @@ When adding new APIs:
 
 - [GitHub Issues](https://github.com/sage-x-project/rs-sage-core/issues)
 - [Security Policy](https://github.com/sage-x-project/rs-sage-core/security/policy)
-- [Contributing Guide](../../CONTRIBUTING.md)

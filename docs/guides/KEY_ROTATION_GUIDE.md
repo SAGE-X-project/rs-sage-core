@@ -255,11 +255,15 @@ Track all rotation events for audit and compliance purposes.
 ### Viewing History
 
 ```rust
+use std::time::UNIX_EPOCH;
+
 // Get rotation history for a key
 let history = rotator.get_rotation_history("signing-key")?;
 
 for event in history {
-    println!("Timestamp: {}", event.timestamp);
+    // A std::time::SystemTime
+    let unix = event.timestamp.duration_since(UNIX_EPOCH)?.as_secs();
+    println!("Unix time: {unix}");
     println!("  Old key: {}", event.old_key_id);
     println!("  New key: {}", event.new_key_id);
     println!("  Reason: {}", event.reason);
@@ -269,15 +273,14 @@ for event in history {
 ### Last Rotation Time
 
 ```rust
-// Get the last rotation timestamp
+// Get the last rotation timestamp, a std::time::SystemTime
 let last_time = rotator.get_last_rotation_time("signing-key")?;
 
 match last_time {
     Some(timestamp) => {
-        println!("Last rotated: {}", timestamp);
-
-        let age = Utc::now().signed_duration_since(timestamp);
-        println!("Age: {} days", age.num_days());
+        // An error when the clock was set back after the rotation
+        let age = timestamp.elapsed()?;
+        println!("Age: {} days", age.as_secs() / 86_400);
     },
     None => {
         println!("Key has never been rotated");
@@ -348,7 +351,7 @@ if history.is_empty() {
 // Log rotation events
 for event in history {
     if event.reason == "manual" {
-        log::info!("Manual rotation at {}: {} -> {}",
+        log::info!("Manual rotation at {:?}: {} -> {}",
                    event.timestamp, event.old_key_id, event.new_key_id);
     }
 }
@@ -389,9 +392,8 @@ fn verify_with_rotation(
     // Try archived keys
     let history = rotator.get_rotation_history(key_id)?;
     for event in history.iter().rev() {
-        let archived_id = format!("{}.old.{}",
-                                  key_id,
-                                  event.timestamp.timestamp());
+        let unix = event.timestamp.duration_since(UNIX_EPOCH)?.as_secs();
+        let archived_id = format!("{}.old.{}", key_id, unix);
         if let Ok(old_key) = storage.load(&archived_id) {
             if verify_signature(message, signature, &old_key) {
                 return Ok(true);
@@ -498,7 +500,7 @@ pub trait KeyRotator: Send + Sync {
     fn get_rotation_history(&self, id: &str) -> Result<Vec<KeyRotationEvent>>;
 
     /// Get the last rotation time for a key
-    fn get_last_rotation_time(&self, id: &str) -> Result<Option<DateTime<Utc>>>;
+    fn get_last_rotation_time(&self, id: &str) -> Result<Option<SystemTime>>;
 
     /// Check if a key needs rotation
     fn needs_rotation(&self, id: &str) -> Result<bool>;
@@ -540,7 +542,7 @@ impl DefaultKeyRotator {
 ```rust
 pub struct KeyRotationEvent {
     /// When the rotation occurred
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: SystemTime,
 
     /// ID of the key that was rotated out
     pub old_key_id: String,
@@ -762,12 +764,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             for key_id in &critical_keys {
                 match rotator_clone.get_last_rotation_time(key_id) {
                     Ok(Some(timestamp)) => {
-                        let age = chrono::Utc::now()
-                            .signed_duration_since(timestamp);
-                        info!("{}: last rotated {} days ago",
-                              key_id, age.num_days());
+                        let days = timestamp.elapsed()
+                            .unwrap_or_default()
+                            .as_secs() / 86_400;
+                        info!("{}: last rotated {} days ago", key_id, days);
 
-                        if age.num_days() > 60 {
+                        if days > 60 {
                             warn!("{}: approaching rotation deadline", key_id);
                         }
                     },
@@ -876,8 +878,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
    ```rust
    let history = rotator.get_rotation_history("key-id")?;
    for event in history {
-       let archived_id = format!("key-id.old.{}",
-                                 event.timestamp.timestamp());
+       let unix = event.timestamp.duration_since(UNIX_EPOCH)?.as_secs();
+       let archived_id = format!("key-id.old.{}", unix);
        println!("Should exist: {}", archived_id);
    }
    ```
@@ -894,17 +896,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
    ```rust
    async fn cleanup_old_keys(
        storage: &dyn KeyStorage,
-       max_age_days: i64,
+       max_age_days: u64,
    ) -> Result<usize> {
-       let cutoff = Utc::now() - chrono::Duration::days(max_age_days);
+       let max_age = Duration::from_secs(max_age_days * 86_400);
+       let cutoff = SystemTime::now() - max_age;
        let all_keys = storage.list()?;
        let mut deleted = 0;
 
        for key_id in all_keys {
            if let Some(timestamp_str) = key_id.strip_prefix("*.old.") {
-               if let Ok(timestamp) = timestamp_str.parse::<i64>() {
-                   let key_time = DateTime::from_timestamp(timestamp, 0)
-                       .unwrap();
+               if let Ok(timestamp) = timestamp_str.parse::<u64>() {
+                   let key_time = UNIX_EPOCH + Duration::from_secs(timestamp);
                    if key_time < cutoff {
                        storage.delete(&key_id)?;
                        deleted += 1;

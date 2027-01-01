@@ -166,7 +166,6 @@
 }</textarea>
                 <br>
                 <button onclick="signHttpRequest()">Sign HTTP Request</button>
-                <button onclick="verifyHttpRequest()">Verify HTTP Request</button>
                 <button onclick="createSignedFetch()">Create Signed Fetch</button>
                 <div id="httpSigningInfo" class="output"></div>
             </div>
@@ -197,7 +196,6 @@
         let currentKeyPair = null;
         let currentSignature = null;
         let httpSigner = null;
-        let httpVerifier = null;
 
         async function initWasm() {
             await init();
@@ -226,9 +224,9 @@
                     currentKeyPair = sage.WasmKeyPair.generateSecp256k1();
                 }
                 
-                // Create HTTP signer/verifier
+                // Create HTTP signer
                 httpSigner = new sage.WasmHttpSigner(currentKeyPair);
-                httpVerifier = new sage.WasmHttpVerifier(currentKeyPair.getPublicKey());
+                httpSigner.setKeyId('did:sage:ethereum:0x1111111111111111111111111111111111111111');
                 
                 displayKeyInfo();
                 log('keyInfo', 'New key pair generated successfully', 'success');
@@ -241,7 +239,6 @@
             currentKeyPair = null;
             currentSignature = null;
             httpSigner = null;
-            httpVerifier = null;
             document.getElementById('keyInfo').innerHTML = '';
             log('keyInfo', 'Keys cleared', 'warning');
         };
@@ -315,7 +312,7 @@
                 
                 currentKeyPair = imported;
                 httpSigner = new sage.WasmHttpSigner(currentKeyPair);
-                httpVerifier = new sage.WasmHttpVerifier(currentKeyPair.getPublicKey());
+                httpSigner.setKeyId('did:sage:ethereum:0x1111111111111111111111111111111111111111');
                 
                 displayKeyInfo();
                 log('keyFormatInfo', 'Key imported successfully', 'success');
@@ -406,11 +403,15 @@
                     headers = JSON.parse(headersText);
                 }
 
-                const signedRequest = httpSigner.signSimpleRequest({
-                    method: method,
-                    url: url,
-                    headers: headers
-                });
+                const request = new sage.WasmHttpRequest(
+                    method,
+                    url,
+                    JSON.stringify(Object.entries(headers)),
+                    new Uint8Array()
+                );
+                const signedRequest = Object.fromEntries(
+                    JSON.parse(httpSigner.signRequest(request))
+                );
 
                 log('httpSigningInfo', `
                     <strong>HTTP Request Signed:</strong><br>

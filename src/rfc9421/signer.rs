@@ -1,16 +1,18 @@
 //! HTTP message signing for RFC 9421 (sage-spec `03-rfc9421.md`).
 
+use crate::clock;
 use crate::crypto::{KeyPair, KeyType, Signer as CryptoSigner};
 use crate::error::{Error, Result};
-use crate::rfc9421::canonicalize::{
-    build_signature_base, canonicalize_request, canonicalize_response, content_digest,
-};
-use crate::rfc9421::dictionary::format_signature_member;
+use crate::rejection::Rejection;
+use crate::rfc9421::base::{request_base, response_base, RequestParts, ResponseParts};
+use crate::rfc9421::digest::check_size;
+use crate::rfc9421::fields::Bare;
+use crate::rfc9421::received::{one_line, CONTENT_DIGEST, SIGNATURE, SIGNATURE_INPUT};
 use crate::rfc9421::{
-    format_signature_input, SignatureAlgorithm, SignatureComponent, SignatureParams,
+    content_digest, format_signature_input, ReceivedSignature, SignatureAlgorithm,
+    SignatureComponent, SignatureParams,
 };
-use http::{HeaderValue, Request, Response};
-use std::time::{SystemTime, UNIX_EPOCH};
+use http::{HeaderMap, HeaderValue, Request, Response};
 
 /// Components SAGE signers cover on a request with a body
 /// (`03-rfc9421.md` §3). `content-type` and `content-digest` are dropped
@@ -67,6 +69,12 @@ pub fn algorithm_for(key_type: KeyType) -> SignatureAlgorithm {
 }
 
 /// Signs HTTP requests and responses.
+///
+/// It signs only what a verifier of the profile accepts, and returns
+/// [`Error::InvalidInput`] for anything else: a message that has a signature, a
+/// `Content-Digest` or an `X-SAGE-DID` that is not the right one, an authority
+/// that is not in its normal form, a body over 16 MiB, or a response to a request
+/// that is not signed or whose body does not match its `Content-Digest`.
 pub struct HttpSigner {
     keypair: KeyPair,
     key_id: String,
@@ -75,8 +83,9 @@ pub struct HttpSigner {
 }
 
 impl HttpSigner {
-    /// Create a signer. The `keyid` parameter defaults to the key's id;
-    /// SAGE deployments set the agent DID with [`HttpSigner::with_key_id`].
+    /// Create a signer. Set the DID of the agent with
+    /// [`HttpSigner::with_key_id`] before you sign: until then `keyid` is the
+    /// id of the key, which is not a DID.
     pub fn new(keypair: KeyPair) -> Self {
         let key_id = keypair.public_key().key_id();
         Self {
@@ -87,7 +96,7 @@ impl HttpSigner {
         }
     }
 
-    /// Set the `keyid` parameter (`did:sage:…` or `did:sage:…#fragment`).
+    /// Set the `keyid` parameter (`did:sage:…` or `did:sage:…#key-1`).
     pub fn with_key_id(mut self, key_id: impl Into<String>) -> Self {
         self.key_id = key_id.into();
         self
@@ -115,42 +124,36 @@ impl HttpSigner {
         &self.key_id
     }
 
+    fn algorithm(&self) -> &'static str {
+        algorithm_for(self.keypair.key_type()).identifier()
+    }
+
     /// Fresh parameters: `keyid`, `alg`, `created = now`, random `nonce`.
     pub fn fresh_params(&self) -> Result<SignatureParams> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::Other("system time error".into()))?
-            .as_secs() as i64;
         Ok(SignatureParams {
             key_id: Some(self.key_id.clone()),
-            alg: Some(
-                algorithm_for(self.keypair.key_type())
-                    .identifier()
-                    .to_string(),
-            ),
-            created: Some(now),
+            alg: Some(self.algorithm().to_string()),
+            created: Some(clock::unix_seconds()?),
             expires: None,
             nonce: Some(uuid::Uuid::new_v4().to_string()),
-            tag: None,
         })
     }
 
     /// Sign a request with the default components. `body` sets
-    /// `Content-Digest`; pass `None` for a request without a body, in which
-    /// case the `content-type` and `content-digest` components are dropped.
+    /// `Content-Digest`; pass `None` or an empty one for a request without a
+    /// body. Header components that the request does not have are left out,
+    /// and so is `content-type` without a body.
     pub fn sign_request<B>(&self, request: Request<B>, body: Option<&[u8]>) -> Result<Request<B>> {
         let params = self.fresh_params()?;
-        // Header components the request does not carry are omitted (the
-        // receiver's policy decides what must be covered); content-digest
-        // is covered whenever a body is given because it is added here.
+        let has_body = body.is_some_and(|body| !body.is_empty());
         let components: Vec<SignatureComponent> = self
             .default_components
             .iter()
             .filter(|c| match c {
-                SignatureComponent::Header(h) if h == "content-digest" => {
-                    body.is_some() || request.headers().contains_key("content-digest")
+                SignatureComponent::Header(name) if name == CONTENT_DIGEST => has_body,
+                SignatureComponent::Header(name) => {
+                    request.headers().contains_key(name) && (has_body || name != "content-type")
                 }
-                SignatureComponent::Header(h) => request.headers().contains_key(h.as_str()),
                 _ => true,
             })
             .cloned()
@@ -167,43 +170,37 @@ impl HttpSigner {
         components: &[SignatureComponent],
         params: &SignatureParams,
     ) -> Result<Request<B>> {
-        if let Some(body) = body {
-            if !request.headers().contains_key("content-digest") {
-                request.headers_mut().insert(
-                    "content-digest",
-                    HeaderValue::from_str(&content_digest(body))
-                        .map_err(|_| Error::InvalidInput("invalid content-digest".into()))?,
-                );
-            }
-        }
-        let values = canonicalize_request(&request, components)?;
-        let sig_input = format_signature_input(components, params);
-        let base = build_signature_base(&values, &sig_input);
-        let signature = self.keypair.sign(base.as_bytes())?;
-        insert_headers(
-            request.headers_mut(),
-            &self.label,
-            &sig_input,
-            &signature.to_bytes(),
-        )?;
+        let body = body.unwrap_or_default();
+        prepare(request.headers_mut(), body)?;
+        let input = self.input(components, params);
+        let signature = read_input(&input)?;
+        let base = request_base(&signature, &RequestParts::new(&request, body)).map_err(refuse)?;
+        self.finish(request.headers_mut(), &input, &signature, &base)?;
         Ok(request)
     }
 
-    /// Sign a response bound to the request it answers, with the reference
-    /// responder's component set.
-    pub fn sign_response<B, R>(
+    /// Sign a response bound to the signed request it answers, with the
+    /// reference responder's component set. `request` has the body that was
+    /// received, and a `Content-Digest` when that is not empty.
+    ///
+    /// Verify the request first: this checks the form of its signature fields
+    /// and that its body matches `Content-Digest`, but has no key to check its
+    /// signature.
+    pub fn sign_response<B, R: AsRef<[u8]>>(
         &self,
         response: Response<B>,
         request: &Request<R>,
         body: Option<&[u8]>,
     ) -> Result<Response<B>> {
         let params = self.fresh_params()?;
-        let components = default_response_components(&response, request, body.is_some());
+        let has_body = body.is_some_and(|body| !body.is_empty());
+        let components = default_response_components(&response, request, has_body);
         self.sign_response_with(response, request, body, &components, &params)
     }
 
-    /// Sign a response with explicit components and parameters.
-    pub fn sign_response_with<B, R>(
+    /// Sign a response with explicit components and parameters. Verify the
+    /// request first, as for [`HttpSigner::sign_response`].
+    pub fn sign_response_with<B, R: AsRef<[u8]>>(
         &self,
         mut response: Response<B>,
         request: &Request<R>,
@@ -211,104 +208,373 @@ impl HttpSigner {
         components: &[SignatureComponent],
         params: &SignatureParams,
     ) -> Result<Response<B>> {
-        if let Some(body) = body {
-            if !response.headers().contains_key("content-digest") {
-                response.headers_mut().insert(
-                    "content-digest",
-                    HeaderValue::from_str(&content_digest(body))
-                        .map_err(|_| Error::InvalidInput("invalid content-digest".into()))?,
-                );
-            }
-        }
-        let values = canonicalize_response(&response, Some(request), components)?;
-        let sig_input = format_signature_input(components, params);
-        let base = build_signature_base(&values, &sig_input);
-        let signature = self.keypair.sign(base.as_bytes())?;
-        insert_headers(
-            response.headers_mut(),
-            &self.label,
-            &sig_input,
-            &signature.to_bytes(),
-        )?;
+        let body = body.unwrap_or_default();
+        prepare(response.headers_mut(), body)?;
+        let input = self.input(components, params);
+        let signature = read_input(&input)?;
+        let base = response_base(
+            &signature,
+            &ResponseParts::new(&response, body),
+            &RequestParts::new(request, request.body().as_ref()),
+        )
+        .map_err(refuse)?;
+        self.finish(response.headers_mut(), &input, &signature, &base)?;
         Ok(response)
     }
 
-    /// The signature base a request would be signed over (for diagnostics).
+    /// The text that the signature of a request without a body is over, for
+    /// diagnostics.
     pub fn signature_base<B>(
         request: &Request<B>,
         components: &[SignatureComponent],
         params: &SignatureParams,
     ) -> Result<String> {
-        let values = canonicalize_request(request, components)?;
-        Ok(build_signature_base(
-            &values,
-            &format_signature_input(components, params),
-        ))
+        let input = format!("sig1={}", format_signature_input(components, params));
+        request_base(&read_input(&input)?, &RequestParts::new(request, &[])).map_err(refuse)
+    }
+
+    /// The value of `Signature-Input`.
+    fn input(&self, components: &[SignatureComponent], params: &SignatureParams) -> String {
+        format!(
+            "{}={}",
+            self.label,
+            format_signature_input(components, params)
+        )
+    }
+
+    /// Check what the base does not show, sign it and add the two fields.
+    fn finish(
+        &self,
+        headers: &mut HeaderMap,
+        input: &str,
+        signature: &ReceivedSignature,
+        base: &str,
+    ) -> Result<()> {
+        let params = signature.params();
+        signature.signer(headers).map_err(refuse)?;
+        if params
+            .alg
+            .as_deref()
+            .is_some_and(|alg| alg != self.algorithm())
+        {
+            return Err(Error::InvalidInput("alg is not the one of the key".into()));
+        }
+        if params
+            .expires
+            .is_some_and(|expires| params.created >= Some(expires))
+        {
+            return Err(Error::InvalidInput("expires is not after created".into()));
+        }
+        let bytes = Bare::Bytes(self.keypair.sign(base.as_bytes())?.to_bytes());
+        insert(headers, SIGNATURE_INPUT, input)?;
+        insert(headers, SIGNATURE, &format!("{}={bytes}", self.label))?;
+        // The limits on sizes hold for the whole message.
+        ReceivedSignature::parse(headers, None).map_err(refuse)?;
+        Ok(())
     }
 }
 
-fn insert_headers(
-    headers: &mut http::HeaderMap,
-    label: &str,
-    sig_input: &str,
-    signature: &[u8],
-) -> Result<()> {
-    headers.insert(
-        "signature-input",
-        HeaderValue::from_str(&format!("{label}={sig_input}"))
-            .map_err(|_| Error::InvalidInput("invalid signature input".into()))?,
-    );
-    headers.insert(
-        "signature",
-        HeaderValue::from_str(&format_signature_member(label, signature))
-            .map_err(|_| Error::InvalidInput("invalid signature value".into()))?,
-    );
+/// A fault in the message or in the arguments, not in a message of a peer.
+fn refuse(reason: Rejection) -> Error {
+    Error::InvalidInput(format!("the message cannot be signed: {}", reason.detail()))
+}
+
+fn read_input(input: &str) -> Result<ReceivedSignature> {
+    ReceivedSignature::from_input(input).map_err(refuse)
+}
+
+/// Set `Content-Digest` for a body, in a message without a signature.
+fn prepare(headers: &mut HeaderMap, body: &[u8]) -> Result<()> {
+    check_size(body).map_err(refuse)?;
+    if headers.contains_key(SIGNATURE_INPUT) || headers.contains_key(SIGNATURE) {
+        return Err(Error::InvalidInput(
+            "the message already has a signature".into(),
+        ));
+    }
+    let digest = (!body.is_empty()).then(|| content_digest(body));
+    let present = one_line(headers, CONTENT_DIGEST).map_err(refuse)?;
+    if present.is_some() && present != digest.as_deref() {
+        return Err(Error::InvalidInput(
+            "Content-Digest is not the one of the body".into(),
+        ));
+    }
+    match digest {
+        Some(digest) => insert(headers, CONTENT_DIGEST, &digest),
+        None => Ok(()),
+    }
+}
+
+fn insert(headers: &mut HeaderMap, name: &'static str, value: &str) -> Result<()> {
+    let value = HeaderValue::from_str(value)
+        .map_err(|_| Error::InvalidInput(format!("{name} is not a header value")))?;
+    headers
+        .try_insert(name, value)
+        .map_err(|_| Error::InvalidInput("the message has too many header fields".into()))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::crypto::KeyType;
+    use crate::crypto::Verifier as _;
 
-    #[test]
-    fn signs_with_digest_nonce_and_byte_sequence() {
-        let kp = KeyPair::generate(KeyType::Ed25519).unwrap();
-        let signer = HttpSigner::new(kp).with_key_id("did:sage:ethereum:0xabc#key-1");
-        let req = Request::builder()
+    const DID: &str = "did:sage:ethereum:0xabc";
+
+    fn signer(kind: KeyType) -> HttpSigner {
+        HttpSigner::new(KeyPair::generate(kind).unwrap()).with_key_id(format!("{DID}#key-1"))
+    }
+
+    fn request(lines: &[(&str, &str)]) -> Request<&'static [u8]> {
+        let start = Request::builder()
             .method("POST")
-            .uri("https://agent-b.example/mcp")
-            .header("content-type", "application/json")
-            .header("x-sage-did", "did:sage:ethereum:0xabc")
-            .header("date", "Tue, 01 Sep 2026 12:00:00 GMT")
-            .body(())
-            .unwrap();
-        let signed = signer.sign_request(req, Some(b"{}")).unwrap();
-        let sig = signed.headers()["signature"].to_str().unwrap();
-        assert!(sig.starts_with("sig1=:") && sig.ends_with(':'));
-        let input = signed.headers()["signature-input"].to_str().unwrap();
-        assert!(input.starts_with("sig1=(\"@method\" \"@target-uri\" \"@authority\" \"content-type\" \"content-digest\" \"x-sage-did\" \"date\");keyid=\"did:sage:ethereum:0xabc#key-1\";alg=\"ed25519\";created="));
-        assert!(input.contains(";nonce=\""));
-        assert_eq!(signed.headers()["content-digest"], content_digest(b"{}"));
+            .uri("https://agent-b.example/mcp");
+        lines
+            .iter()
+            // As bytes, which can also be a value that is not ASCII
+            .fold(start, |b, (name, value)| b.header(*name, value.as_bytes()))
+            .body(&b"{}"[..])
+            .unwrap()
+    }
+
+    fn input(headers: &HeaderMap) -> &str {
+        headers[SIGNATURE_INPUT].to_str().unwrap()
     }
 
     #[test]
-    fn no_body_drops_content_components() {
-        let kp = KeyPair::generate(KeyType::Secp256k1).unwrap();
-        let signer = HttpSigner::new(kp);
-        let req = Request::builder()
-            .method("GET")
-            .uri("https://agent-b.example/health")
-            .header("x-sage-did", "did:sage:ethereum:0xabc")
-            .header("date", "Tue, 01 Sep 2026 12:00:00 GMT")
-            .body(())
-            .unwrap();
-        let signed = signer.sign_request(req, None).unwrap();
-        let input = signed.headers()["signature-input"].to_str().unwrap();
-        assert!(input.starts_with(
-            "sig1=(\"@method\" \"@target-uri\" \"@authority\" \"x-sage-did\" \"date\")"
-        ));
-        assert!(input.contains("alg=\"es256k\""));
-        assert!(!signed.headers().contains_key("content-digest"));
+    fn a_request_covers_what_it_has() {
+        let lines = [
+            ("content-type", "application/json"),
+            ("x-sage-did", DID),
+            ("date", "Tue, 01 Sep 2026 12:00:00 GMT"),
+        ];
+        let signer = signer(KeyType::Ed25519);
+        let signed = signer.sign_request(request(&lines), Some(b"{}")).unwrap();
+        let start = "sig1=(\"@method\" \"@target-uri\" \"@authority\" \"content-type\" \"content-digest\" \"x-sage-did\" \"date\");keyid=\"did:sage:ethereum:0xabc#key-1\";alg=\"ed25519\";created=";
+        assert!(input(signed.headers()).starts_with(start));
+        assert!(input(signed.headers()).contains(";nonce=\""));
+        assert_eq!(signed.headers()[CONTENT_DIGEST], content_digest(b"{}"));
+
+        for body in [None, Some(&b""[..])] {
+            let signed = signer.sign_request(request(&lines), body).unwrap();
+            let start =
+                "sig1=(\"@method\" \"@target-uri\" \"@authority\" \"x-sage-did\" \"date\");";
+            assert!(input(signed.headers()).starts_with(start));
+            assert!(!signed.headers().contains_key(CONTENT_DIGEST));
+        }
+    }
+
+    /// A `HeaderMap` holds a limited number of fields.
+    #[test]
+    fn a_message_without_room_for_the_signature_is_not_signed() {
+        let signer = signer(KeyType::Ed25519);
+        let asked = signer.sign_request(request(&[]), Some(b"{}")).unwrap();
+        let mut headers = HeaderMap::new();
+        for i in 0.. {
+            let name = http::HeaderName::try_from(format!("x-{i}")).unwrap();
+            if headers
+                .try_insert(name, HeaderValue::from_static("1"))
+                .is_err()
+            {
+                break;
+            }
+        }
+        let mut full = request(&[]);
+        *full.headers_mut() = headers.clone();
+        let mut answer = Response::new(());
+        *answer.headers_mut() = headers;
+        for body in [None, Some(&b"{}"[..])] {
+            let request = signer.sign_request(full.clone(), body).map(|_| ());
+            let response = signer.sign_response(answer.clone(), &asked, body);
+            for signed in [request, response.map(|_| ())] {
+                let error = signed.unwrap_err().to_string();
+                assert!(error.ends_with("too many header fields"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_over_the_limit_is_not_signed() {
+        let signer = signer(KeyType::Ed25519);
+        let asked = signer.sign_request(request(&[]), Some(b"{}")).unwrap();
+        let limit = 16 * 1024 * 1024;
+        let body = vec![b'a'; limit + 1];
+        for (body, signed) in [(&body[..limit], true), (&body, false)] {
+            let result = signer.sign_request(request(&[]), Some(body));
+            assert_eq!(result.is_ok(), signed);
+            let result = signer.sign_response(Response::new(()), &asked, Some(body));
+            assert_eq!(result.is_ok(), signed);
+        }
+    }
+
+    #[test]
+    fn a_signature_is_over_the_base() {
+        for kind in [KeyType::Ed25519, KeyType::Secp256k1, KeyType::P256] {
+            let signer = signer(kind);
+            let signed = signer.sign_request(request(&[]), None).unwrap();
+            let received = ReceivedSignature::parse(signed.headers(), None).unwrap();
+            let base =
+                HttpSigner::signature_base(&signed, received.components(), received.params())
+                    .unwrap();
+            let bytes = crate::crypto::Signature::from_bytes(kind, received.signature()).unwrap();
+            let key = signer.keypair.public_key();
+            key.verify(base.as_bytes(), &bytes).unwrap();
+            assert!(base.starts_with("\"@method\": POST\n\"@target-uri\": "));
+            assert_eq!(received.params().alg.as_deref(), Some(signer.algorithm()));
+        }
+    }
+
+    #[test]
+    fn a_response_covers_its_request() {
+        let signer = signer(KeyType::Ed25519);
+        let asked = signer.sign_request(request(&[]), Some(b"{}")).unwrap();
+        let answer = || {
+            Response::builder()
+                .header("content-type", "application/json")
+                .body(())
+                .unwrap()
+        };
+        let signed = signer.sign_response(answer(), &asked, Some(b"ok")).unwrap();
+        let start = "sig1=(\"@status\" \"@method\";req \"@target-uri\";req \"@authority\";req \"content-digest\";req \"signature\";req \"content-type\" \"content-digest\");";
+        assert!(input(signed.headers()).starts_with(start));
+        assert!(signer
+            .sign_response(answer(), &request(&[]), Some(b"ok"))
+            .is_err());
+    }
+
+    #[test]
+    fn only_a_message_of_the_profile_is_signed() {
+        let signer = signer(KeyType::Ed25519);
+        let digest = content_digest(b"{}");
+        let other = content_digest(b"{ }");
+        let long = "a".repeat(64 * 1024);
+        for (lines, body, signed) in [
+            (vec![("x-sage-did", DID)], &b"{}"[..], true),
+            (vec![("x-sage-did", "did:sage:eth:0xabc")], b"{}", true),
+            (vec![("content-digest", digest.as_str())], b"{}", true),
+            (vec![("content-digest", other.as_str())], b"{}", false),
+            (vec![("content-digest", digest.as_str())], b"", false),
+            (vec![("content-digest", digest.as_str()); 2], b"{}", false),
+            (vec![("x-sage-did", "did:sage:ethereum:0xabd")], b"", false),
+            (vec![("signature", "sig1=:AQ==:")], b"", false),
+            (vec![("signature-input", "sig2=()")], b"", false),
+            (vec![("date", "é")], b"", false),
+            (vec![("x-long", long.as_str())], b"", false),
+        ] {
+            let result = signer.sign_request(request(&lines), Some(body));
+            assert_eq!(result.is_ok(), signed, "{:.60}", format!("{lines:?}"));
+        }
+        for uri in [
+            "/mcp",
+            "https://Agent-b.example/",
+            "https://agent-b.example:443/",
+        ] {
+            let request = Request::builder().uri(uri).body(()).unwrap();
+            assert!(signer.sign_request(request, None).is_err(), "{uri}");
+        }
+    }
+
+    #[test]
+    fn only_the_parameters_of_the_profile_are_signed() {
+        let signer = signer(KeyType::Ed25519);
+        let fresh = signer.fresh_params().unwrap();
+        let sign = |params: SignatureParams| {
+            let components = [
+                SignatureComponent::Method,
+                SignatureComponent::TargetUri,
+                SignatureComponent::Authority,
+            ];
+            signer
+                .sign_request_with(request(&[]), None, &components, &params)
+                .is_ok()
+        };
+        let created = fresh.created.unwrap();
+        let none = SignatureParams::default;
+        assert!(sign(fresh.clone()));
+        for (params, signed) in [
+            (
+                SignatureParams {
+                    alg: None,
+                    ..none()
+                },
+                true,
+            ),
+            (
+                SignatureParams {
+                    expires: Some(created + 1),
+                    ..none()
+                },
+                true,
+            ),
+            (
+                SignatureParams {
+                    expires: Some(created),
+                    ..none()
+                },
+                false,
+            ),
+            (
+                SignatureParams {
+                    alg: Some("es256k".into()),
+                    ..none()
+                },
+                false,
+            ),
+            (
+                SignatureParams {
+                    nonce: Some("short".into()),
+                    ..none()
+                },
+                false,
+            ),
+            (
+                SignatureParams {
+                    key_id: Some("key-1".into()),
+                    ..none()
+                },
+                false,
+            ),
+            (
+                SignatureParams {
+                    created: Some(-1),
+                    ..none()
+                },
+                false,
+            ),
+        ] {
+            let params = SignatureParams {
+                key_id: params.key_id.or_else(|| fresh.key_id.clone()),
+                created: params.created.or(fresh.created),
+                nonce: params.nonce.or_else(|| fresh.nonce.clone()),
+                ..params
+            };
+            assert_eq!(sign(params.clone()), signed, "{params:?}");
+        }
+        for (created, nonce) in [(None, fresh.nonce.clone()), (fresh.created, None)] {
+            assert!(!sign(SignatureParams {
+                created,
+                nonce,
+                ..fresh.clone()
+            }));
+        }
+    }
+
+    #[test]
+    fn a_signer_needs_a_did_and_a_label() {
+        let key = KeyPair::generate(KeyType::Ed25519).unwrap();
+        let signer = HttpSigner::new(key);
+        assert!(signer.sign_request(request(&[]), None).is_err());
+        let signer = signer.with_key_id(DID).with_label("other");
+        let signed = signer.sign_request(request(&[]), None).unwrap();
+        assert!(input(signed.headers()).starts_with("other=("));
+        for label in ["", "A", "a b", "a=(), b"] {
+            let signer = signer_with(&signer, label);
+            assert!(signer.sign_request(request(&[]), None).is_err(), "{label}");
+        }
+    }
+
+    fn signer_with(signer: &HttpSigner, label: &str) -> HttpSigner {
+        HttpSigner::new(signer.keypair.clone())
+            .with_key_id(DID)
+            .with_label(label)
     }
 }

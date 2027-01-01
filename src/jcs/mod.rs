@@ -5,7 +5,13 @@
 //! number literals verbatim so that canonicalisation never depends on how
 //! another library parsed them.
 
+mod signed;
+
 use crate::error::{Error, Result};
+use crate::rejection::{Reason, Rejection};
+use std::collections::HashSet;
+
+pub use signed::SignedObject;
 
 /// A parsed JSON value with the number literal preserved.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,41 +30,96 @@ pub enum Value {
     Object(Vec<(String, Value)>),
 }
 
-/// Canonicalise a JSON document.
+/// Deepest nesting of arrays and objects in any JSON that the module reads.
+/// Signed JSON of 0.9.0 has at most 16 levels, and `serde_json` stops here too.
+const MAX_DEPTH: usize = 128;
+
+/// What a parse refuses beyond malformed JSON.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Deepest nesting of arrays and objects, at most [`MAX_DEPTH`].
+    depth: usize,
+    /// Most members of an object and elements of an array.
+    entries: usize,
+    /// The rules for signed JSON: no numbers, and no two member names that
+    /// differ only in case.
+    signed: bool,
+}
+
+/// The limits for JSON that is not received signed JSON.
+const ANY_JSON: Limits = Limits {
+    depth: MAX_DEPTH,
+    entries: usize::MAX,
+    signed: false,
+};
+
+/// Why a text was not read.
+struct Refusal {
+    reason: Reason,
+    what: &'static str,
+    /// The offset in the text, when there is one.
+    at: Option<usize>,
+}
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        let what = refusal.what;
+        Error::ValidationError(match refusal.at {
+            Some(at) => format!("jcs: {what} at byte {at}"),
+            None => format!("jcs: {what}"),
+        })
+    }
+}
+
+impl From<Refusal> for Rejection {
+    fn from(refusal: Refusal) -> Self {
+        Rejection::new(refusal.reason, refusal.what)
+    }
+}
+
+type Read<T> = std::result::Result<T, Refusal>;
+
+/// Canonicalise a JSON document (sage-spec `02-jcs.md` §1). It reads at most 128
+/// levels of nesting.
 ///
-/// This historical entry point has no size, member or depth limits and
-/// normalises `-0`. It is not a SAGE 0.10.0 validation entry point; use
-/// [`crate::guard010::canonicalize`] for 0.10.0 JSON.
-#[deprecated(
-    since = "0.4.0",
-    note = "use guard010::canonicalize, or guard010::canonical_manifest for manifests"
-)]
+/// This is the algorithm only: it accepts numbers and has no limit on size or
+/// members. Read received signed JSON with [`SignedObject`], and use
+/// [`crate::guard010::canonicalize`] for SAGE 0.10.0 JSON.
 pub fn canonicalize(input: &[u8]) -> Result<Vec<u8>> {
     canonical(input)
 }
 
-/// The shared implementation behind [`canonicalize`]. SAGE 0.10.0 modules call
-/// it directly so that they do not depend on the historical public entry point.
+/// [`canonicalize`] for the other modules of this crate, with the same limit.
 pub(crate) fn canonical(input: &[u8]) -> Result<Vec<u8>> {
-    let text = std::str::from_utf8(input)
-        .map_err(|e| Error::ValidationError(format!("jcs: invalid UTF-8: {e}")))?;
-    let value = parse(text)?;
-    let mut out = String::with_capacity(text.len());
+    let value = parse_within(input, ANY_JSON)?;
+    let mut out = String::with_capacity(input.len());
     write_value(&value, &mut out)?;
     Ok(out.into_bytes())
 }
 
-/// Parse a JSON document into a [`Value`].
+/// Parse a JSON document into a [`Value`]. It reads at most 128 levels of
+/// nesting and has no limit on the size.
 pub fn parse(text: &str) -> Result<Value> {
+    Ok(parse_within(text.as_bytes(), ANY_JSON)?)
+}
+
+fn parse_within(input: &[u8], limits: Limits) -> Read<Value> {
+    let text = std::str::from_utf8(input).map_err(|e| Refusal {
+        reason: Reason::Malformed,
+        what: "invalid UTF-8",
+        at: Some(e.valid_up_to()),
+    })?;
     let mut p = Parser {
         s: text.as_bytes(),
         i: 0,
+        depth: 0,
+        limits,
     };
     p.ws();
     let v = p.value()?;
     p.ws();
     if p.i != p.s.len() {
-        return Err(Error::ValidationError("jcs: trailing characters".into()));
+        return Err(p.err("trailing characters"));
     }
     Ok(v)
 }
@@ -73,6 +134,9 @@ pub fn to_string(value: &Value) -> Result<String> {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    /// Arrays and objects that are open at `i`.
+    depth: usize,
+    limits: Limits,
 }
 
 impl Parser<'_> {
@@ -82,24 +146,32 @@ impl Parser<'_> {
         }
     }
 
-    fn err(&self, msg: &str) -> Error {
-        Error::ValidationError(format!("jcs: {msg} at byte {}", self.i))
+    fn err(&self, what: &'static str) -> Refusal {
+        self.refuse(Reason::Malformed, what)
+    }
+
+    fn refuse(&self, reason: Reason, what: &'static str) -> Refusal {
+        Refusal {
+            reason,
+            what,
+            at: Some(self.i),
+        }
     }
 
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
     }
 
-    fn expect(&mut self, lit: &str) -> Result<()> {
+    fn expect(&mut self, lit: &str) -> Read<()> {
         if self.s[self.i..].starts_with(lit.as_bytes()) {
             self.i += lit.len();
             Ok(())
         } else {
-            Err(self.err(&format!("expected {lit}")))
+            Err(self.err("unexpected character"))
         }
     }
 
-    fn value(&mut self) -> Result<Value> {
+    fn value(&mut self) -> Read<Value> {
         match self.peek() {
             Some(b'n') => self.expect("null").map(|_| Value::Null),
             Some(b't') => self.expect("true").map(|_| Value::Bool(true)),
@@ -107,12 +179,17 @@ impl Parser<'_> {
             Some(b'"') => self.string().map(Value::String),
             Some(b'[') => self.array(),
             Some(b'{') => self.object(),
-            Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
+            Some(c) if c == b'-' || c.is_ascii_digit() => {
+                if self.limits.signed {
+                    return Err(self.err("signed JSON has no numbers"));
+                }
+                self.number()
+            }
             _ => Err(self.err("unexpected character")),
         }
     }
 
-    fn number(&mut self) -> Result<Value> {
+    fn number(&mut self) -> Read<Value> {
         let start = self.i;
         if self.peek() == Some(b'-') {
             self.i += 1;
@@ -152,7 +229,7 @@ impl Parser<'_> {
         }
     }
 
-    fn string(&mut self) -> Result<String> {
+    fn string(&mut self) -> Read<String> {
         self.expect("\"")?;
         let mut out = String::new();
         loop {
@@ -210,33 +287,62 @@ impl Parser<'_> {
         }
     }
 
-    fn hex4(&mut self) -> Result<u32> {
+    fn hex4(&mut self) -> Read<u32> {
         if self.i + 4 > self.s.len() {
             return Err(self.err("short \\u escape"));
         }
         let h =
             std::str::from_utf8(&self.s[self.i..self.i + 4]).map_err(|_| self.err("bad hex"))?;
+        // `from_str_radix` also reads a sign.
+        if h.starts_with('+') {
+            return Err(self.err("bad hex"));
+        }
         let v = u32::from_str_radix(h, 16).map_err(|_| self.err("bad hex"))?;
         self.i += 4;
         Ok(v)
     }
 
-    fn array(&mut self) -> Result<Value> {
-        self.expect("[")?;
+    /// Steps over the bracket that opens an array or object.
+    fn open(&mut self) -> Read<()> {
+        if self.depth == self.limits.depth {
+            return Err(self.refuse(Reason::TooLarge, "nesting is too deep"));
+        }
+        self.depth += 1;
+        self.i += 1;
+        Ok(())
+    }
+
+    /// Whether an array or object that has `len` entries may have another.
+    fn room(&self, len: usize) -> Read<()> {
+        if len == self.limits.entries {
+            return Err(self.refuse(Reason::TooLarge, "too many members or elements"));
+        }
+        Ok(())
+    }
+
+    /// Steps over the bracket that closes it.
+    fn close(&mut self) {
+        self.depth -= 1;
+        self.i += 1;
+    }
+
+    fn array(&mut self) -> Read<Value> {
+        self.open()?;
         let mut items = Vec::new();
         self.ws();
         if self.peek() == Some(b']') {
-            self.i += 1;
+            self.close();
             return Ok(Value::Array(items));
         }
         loop {
             self.ws();
+            self.room(items.len())?;
             items.push(self.value()?);
             self.ws();
             match self.peek() {
                 Some(b',') => self.i += 1,
                 Some(b']') => {
-                    self.i += 1;
+                    self.close();
                     return Ok(Value::Array(items));
                 }
                 _ => return Err(self.err("expected , or ]")),
@@ -244,12 +350,13 @@ impl Parser<'_> {
         }
     }
 
-    fn object(&mut self) -> Result<Value> {
-        self.expect("{")?;
+    fn object(&mut self) -> Read<Value> {
+        self.open()?;
         let mut members: Vec<(String, Value)> = Vec::new();
+        let (mut names, mut folded) = (HashSet::new(), HashSet::new());
         self.ws();
         if self.peek() == Some(b'}') {
-            self.i += 1;
+            self.close();
             return Ok(Value::Object(members));
         }
         loop {
@@ -257,9 +364,13 @@ impl Parser<'_> {
             if self.peek() != Some(b'"') {
                 return Err(self.err("expected object key"));
             }
+            self.room(members.len())?;
             let key = self.string()?;
-            if members.iter().any(|(k, _)| *k == key) {
-                return Err(self.err("duplicate object key"));
+            if !names.insert(key.clone()) {
+                return Err(self.refuse(Reason::Duplicate, "duplicate object key"));
+            }
+            if self.limits.signed && !folded.insert(key.to_ascii_lowercase()) {
+                return Err(self.refuse(Reason::Duplicate, "object keys differ only in case"));
             }
             self.ws();
             self.expect(":")?;
@@ -270,7 +381,7 @@ impl Parser<'_> {
             match self.peek() {
                 Some(b',') => self.i += 1,
                 Some(b'}') => {
-                    self.i += 1;
+                    self.close();
                     return Ok(Value::Object(members));
                 }
                 _ => return Err(self.err("expected , or }")),
@@ -305,25 +416,23 @@ fn write_value(v: &Value, out: &mut String) -> Result<()> {
             }
             out.push(']');
         }
-        Value::Object(members) => {
-            let mut sorted: Vec<&(String, Value)> = members.iter().collect();
-            sorted.sort_by(|a, b| {
-                a.0.encode_utf16()
-                    .collect::<Vec<u16>>()
-                    .cmp(&b.0.encode_utf16().collect::<Vec<u16>>())
-            });
-            out.push('{');
-            for (i, (k, v)) in sorted.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_string(k, out);
-                out.push(':');
-                write_value(v, out)?;
-            }
-            out.push('}');
-        }
+        Value::Object(members) => write_object(members.iter().collect(), out)?,
     }
+    Ok(())
+}
+
+fn write_object(mut members: Vec<&(String, Value)>, out: &mut String) -> Result<()> {
+    members.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+    out.push('{');
+    for (i, (k, v)) in members.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_string(k, out);
+        out.push(':');
+        write_value(v, out)?;
+    }
+    out.push('}');
     Ok(())
 }
 
@@ -346,6 +455,35 @@ fn write_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
+/// The fewest digits that read as `x`, which is positive, in scientific
+/// notation. Of several such numbers it is the closest, and of two that are as
+/// close the one whose last digit is even (ECMAScript `Number::toString`).
+fn shortest(x: f64) -> String {
+    let short = format!("{x:e}"); // the closest, but not always the even one
+    even_of_tie(x, &short).unwrap_or(short)
+}
+
+/// The even one of the two numbers with as many digits as `short` that are as
+/// close to `x`. `None` when there is no such tie.
+fn even_of_tie(x: f64, short: &str) -> Option<String> {
+    let (digits, exponent) = short.split_once('e')?;
+    let decimals = digits.split_once('.')?.1.len();
+    // In a tie, `x` has one more digit, 5, and only zeros after it.
+    let longer = format!("{x:.*e}", decimals + 1);
+    let below = longer.split_once('e')?.0.strip_suffix('5')?;
+    // No `f64` has more than 767 digits.
+    let all = format!("{x:.766e}");
+    let rest = all.split_once('e')?.0.strip_prefix(below)?;
+    if rest.trim_end_matches('0') != "5" {
+        return None;
+    }
+    let (start, last) = below.split_at(below.len() - 1);
+    let last: u8 = last.parse().ok()?;
+    // After 9 the number above has fewer digits, and it does not read as `x`.
+    let even = Some(last + last % 2).filter(|digit| *digit < 10)?;
+    Some(format!("{start}{even}e{exponent}")).filter(|tie| tie.parse() == Ok(x))
+}
+
 /// ECMAScript `Number::toString` applied to a JSON number literal.
 pub fn number_to_string(literal: &str) -> Result<String> {
     let x: f64 = literal
@@ -360,7 +498,7 @@ pub fn number_to_string(literal: &str) -> Result<String> {
         return Ok("0".into()); // covers -0
     }
     let neg = x < 0.0;
-    let sci = format!("{:e}", x.abs()); // shortest round-trip digits, e.g. "3.333333333333333e8"
+    let sci = shortest(x.abs()); // e.g. "3.333333333333333e8"
     let (mant, exp) = sci.split_once('e').unwrap();
     let exp: i32 = exp.parse().unwrap();
     let digits: String = mant.chars().filter(|c| *c != '.').collect();
@@ -396,7 +534,6 @@ pub fn number_to_string(literal: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-#[allow(deprecated)] // tests of the legacy entry point
 mod tests {
     use super::*;
 
@@ -451,10 +588,95 @@ mod tests {
             ("5e-324", "5e-324"),
             ("1.7976931348623157e308", "1.7976931348623157e+308"),
             ("9007199254740993", "9007199254740992"),
+            ("9007199254740993.5", "9007199254740994"),
         ] {
             assert_eq!(number_to_string(lit).unwrap(), want, "{lit}");
         }
         assert!(number_to_string("1e400").is_err());
+    }
+
+    #[test]
+    fn the_module_reads_at_most_128_levels_of_nesting() {
+        let arrays = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let objects = |n: usize| format!("{}1{}", r#"{"a":"#.repeat(n), "}".repeat(n));
+        let mixed = format!("{}1{}", r#"[{"a":"#.repeat(64), "}]".repeat(64));
+        // Siblings do not add up.
+        let wide = format!("[{}]", vec![arrays(127); 3].join(","));
+        for deepest in [arrays(128), objects(128), mixed, wide] {
+            let bytes = deepest.as_bytes();
+            assert_eq!(canonicalize(bytes).unwrap(), bytes);
+            assert_eq!(canonical(bytes).unwrap(), bytes);
+            assert_eq!(to_string(&parse(&deepest).unwrap()).unwrap(), deepest);
+            for deeper in [format!("[{deepest}]"), format!(r#"{{"a":{deepest}}}"#)] {
+                let detail = "jcs: nesting is too deep at byte";
+                for error in [
+                    canonicalize(deeper.as_bytes()).unwrap_err(),
+                    canonical(deeper.as_bytes()).unwrap_err(),
+                    parse(&deeper).unwrap_err(),
+                ] {
+                    assert!(error.to_string().contains(detail), "{error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_unicode_escape_has_four_hex_digits() {
+        assert_eq!(
+            canonicalize(br#""\u0041\u00E9""#).unwrap(),
+            "\"A\u{e9}\"".as_bytes()
+        );
+        for text in [
+            r#""\u+041""#,
+            r#""\u-041""#,
+            r#""\u 041""#,
+            r#""\u041""#,
+            r#""\ud83d\u+e02""#,
+        ] {
+            assert!(canonicalize(text.as_bytes()).is_err(), "{text}");
+            assert!(parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_object_has_many_members() {
+        let members = |n: usize| {
+            (0..n)
+                .map(|i| format!(r#""k{i:06}":1"#))
+                .collect::<Vec<_>>()
+        };
+        let text = format!("{{{}}}", members(100_000).join(","));
+        assert_eq!(canonicalize(text.as_bytes()).unwrap(), text.as_bytes());
+        let twice = format!(r#"{{{},"k000007":1}}"#, members(100_000).join(","));
+        let error = canonicalize(twice.as_bytes()).unwrap_err().to_string();
+        assert!(error.contains("duplicate object key"), "{error}");
+    }
+
+    /// The last digit is even when two numbers with the fewest digits are as
+    /// close, as in ECMAScript.
+    #[test]
+    fn a_tie_between_two_shortest_numbers_goes_to_the_even_digit() {
+        for (literal, want) in [
+            ("175060678733307.625", "175060678733307.62"),
+            ("-175060678733307.625", "-175060678733307.62"),
+            ("175060678733307.875", "175060678733307.88"),
+            ("175060678733307.375", "175060678733307.38"),
+            // Not ties: the exact value is a little above the middle.
+            ("147565.47396881355", "147565.47396881355"),
+            ("8970131923615777e6", "8.970131923615777e+21"),
+        ] {
+            assert_eq!(number_to_string(literal).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn the_rules_for_signed_json_do_not_apply_to_other_json() {
+        let long = format!("[{}]", vec!["1"; 1000].join(","));
+        for text in [r#"{"A":1,"a":{"b":-0.5}}"#, &long] {
+            assert_eq!(canonicalize(text.as_bytes()).unwrap(), text.as_bytes());
+            assert_eq!(to_string(&parse(text).unwrap()).unwrap(), text);
+            assert!(SignedObject::parse(text.as_bytes()).is_err());
+        }
     }
 
     #[test]

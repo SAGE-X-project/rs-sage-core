@@ -1,5 +1,9 @@
 # rs-sage-core 리팩토링 빠른 시작 가이드
 
+> **기록 문서.** 2025년 1월의 설계안이다. 여기에 나오는 `core` 모듈(`Message`, `MessageBuilder`,
+> `VerificationService`)은 0.4.0에서 없어졌다. HTTP 메시지는 `rfc9421::HttpSigner`로 서명하고
+> `rfc9421::HttpVerifier`로 검증한다.
+
 > **목적**: 개발자가 즉시 구현을 시작할 수 있도록 단계별 지침 제공
 
 ## 🚀 즉시 시작하기

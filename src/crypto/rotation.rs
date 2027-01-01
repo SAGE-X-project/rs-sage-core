@@ -33,15 +33,15 @@
 //! let history = rotator.get_rotation_history("my-key-id")?;
 //! ```
 
+use crate::clock;
 use crate::crypto::keys::KeyPair;
 use crate::crypto::storage::KeyStorage;
 use crate::error::{Error, Result};
-use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::task::JoinHandle;
 
 /// Configuration for key rotation behavior
@@ -78,13 +78,21 @@ impl Default for KeyRotationConfig {
     }
 }
 
+/// How long ago `time` was. It is zero for a time in the future, after the clock
+/// was set back.
+fn age_of(time: SystemTime) -> Duration {
+    clock::system_time()
+        .duration_since(time)
+        .unwrap_or_default()
+}
+
 /// Event representing a key rotation occurrence
 ///
 /// Each rotation creates an event that is stored in the rotation history.
 #[derive(Debug, Clone)]
 pub struct KeyRotationEvent {
     /// When the rotation occurred
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: SystemTime,
 
     /// ID of the key that was rotated out
     pub old_key_id: String,
@@ -102,7 +110,7 @@ impl KeyRotationEvent {
     /// Create a new rotation event
     pub fn new(old_key_id: String, new_key_id: String, reason: String) -> Self {
         Self {
-            timestamp: Utc::now(),
+            timestamp: clock::system_time(),
             old_key_id,
             new_key_id,
             reason,
@@ -174,7 +182,7 @@ pub trait KeyRotator: Send + Sync {
     /// # Returns
     ///
     /// The timestamp of the last rotation, or None if never rotated
-    fn get_last_rotation_time(&self, id: &str) -> Result<Option<DateTime<Utc>>> {
+    fn get_last_rotation_time(&self, id: &str) -> Result<Option<SystemTime>> {
         let history = self.get_rotation_history(id)?;
         Ok(history.last().map(|event| event.timestamp))
     }
@@ -192,8 +200,7 @@ pub trait KeyRotator: Send + Sync {
         let config = self.get_rotation_config();
 
         if let Some(last_rotation) = self.get_last_rotation_time(id)? {
-            let age = Utc::now().signed_duration_since(last_rotation);
-            let age_duration = Duration::from_secs(age.num_seconds().max(0) as u64);
+            let age_duration = age_of(last_rotation);
 
             // Check if max age exceeded
             if age_duration >= config.max_key_age {
@@ -293,7 +300,7 @@ impl DefaultKeyRotator {
     fn handle_old_key_sync(&self, id: &str, old_key: &KeyPair, keep_old: bool) -> Result<()> {
         if keep_old {
             // Archive old key with timestamp suffix
-            let timestamp = Utc::now().timestamp();
+            let timestamp = clock::unix_seconds()?;
             let archived_id = format!("{id}.old.{timestamp}");
             self.storage.store(&archived_id, old_key)?;
         }
@@ -406,10 +413,7 @@ impl DefaultKeyRotator {
                     // Check if rotation is needed
                     let needs_rotation = if let Some(events) = history.get(&key_id) {
                         if let Some(last_event) = events.last() {
-                            let age = Utc::now().signed_duration_since(last_event.timestamp);
-                            // Use milliseconds for sub-second precision
-                            let age_duration =
-                                Duration::from_millis(age.num_milliseconds().max(0) as u64);
+                            let age_duration = age_of(last_event.timestamp);
 
                             age_duration >= rotation_interval || age_duration >= max_key_age
                         } else {
@@ -420,8 +424,11 @@ impl DefaultKeyRotator {
                     };
 
                     if needs_rotation {
-                        // Perform rotation
-                        if let Ok(old_key) = storage.load(&key_id) {
+                        // Perform rotation, when there is a time for the name
+                        // of the archived key
+                        if let (Ok(old_key), Ok(timestamp)) =
+                            (storage.load(&key_id), clock::unix_seconds())
+                        {
                             let old_key_id = old_key.key_id().to_string();
                             let key_type = old_key.key_type();
 
@@ -432,7 +439,6 @@ impl DefaultKeyRotator {
                                 if storage.store(&key_id, &new_key).is_ok() {
                                     // Handle old key
                                     if keep_old_keys {
-                                        let timestamp = Utc::now().timestamp();
                                         let archived_id = format!("{key_id}.old.{timestamp}");
                                         let _ = storage.store(&archived_id, &old_key);
                                     }
@@ -528,7 +534,7 @@ impl KeyRotator for DefaultKeyRotator {
             .ok_or_else(|| Error::NotFound(format!("No rotation history for key: {id}")))
     }
 
-    fn get_last_rotation_time(&self, id: &str) -> Result<Option<DateTime<Utc>>> {
+    fn get_last_rotation_time(&self, id: &str) -> Result<Option<SystemTime>> {
         match self.get_rotation_history(id) {
             Ok(history) => Ok(history.last().map(|event| event.timestamp)),
             Err(Error::NotFound(_)) => Ok(None),
@@ -541,9 +547,7 @@ impl KeyRotator for DefaultKeyRotator {
 
         match self.get_last_rotation_time(id)? {
             Some(last_rotation) => {
-                let age = Utc::now().signed_duration_since(last_rotation);
-                // Use milliseconds for sub-second precision
-                let age_duration = Duration::from_millis(age.num_milliseconds().max(0) as u64);
+                let age_duration = age_of(last_rotation);
 
                 // Check if max age exceeded
                 if age_duration >= config.max_key_age {
@@ -580,6 +584,14 @@ mod tests {
     }
 
     #[test]
+    fn test_age_of_a_time() {
+        let hour = Duration::from_secs(3600);
+        let age = age_of(SystemTime::now() - hour);
+        assert!((hour..hour * 2).contains(&age), "{age:?}");
+        assert_eq!(age_of(SystemTime::now() + hour), Duration::ZERO);
+    }
+
+    #[test]
     fn test_rotation_event_creation() {
         let event = KeyRotationEvent::new(
             "old-key".to_string(),
@@ -590,7 +602,7 @@ mod tests {
         assert_eq!(event.old_key_id, "old-key");
         assert_eq!(event.new_key_id, "new-key");
         assert_eq!(event.reason, "test");
-        assert!(event.timestamp <= Utc::now());
+        assert!(event.timestamp <= SystemTime::now());
     }
 
     #[test]
@@ -797,9 +809,9 @@ mod tests {
         assert!(last_time.is_none());
 
         // Rotate and check
-        let before_rotation = Utc::now();
+        let before_rotation = SystemTime::now();
         rotator.rotate("test-key").unwrap();
-        let after_rotation = Utc::now();
+        let after_rotation = SystemTime::now();
 
         let last_time = rotator.get_last_rotation_time("test-key").unwrap();
         assert!(last_time.is_some());
@@ -1002,7 +1014,7 @@ mod tests {
         for _ in 0..3 {
             std::thread::sleep(Duration::from_millis(10));
             rotator.rotate("test-key").unwrap();
-            timestamps.push(Utc::now());
+            timestamps.push(SystemTime::now());
         }
 
         // Check history order

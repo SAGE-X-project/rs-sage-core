@@ -2,13 +2,13 @@
 
 Core cryptographic library for SAGE (Secure Agent Guarantee Engine) written in Rust.
 
-> **Status (2026-09-12): aligned with [sage-spec](https://github.com/SAGE-X-project/sage-spec) 1.0.0-draft.1.**
-> Signatures, JCS, RFC 9421 HTTP message signatures, session records, the HPKE
-> handshake and `did:sage` all pass the shared test vectors byte for byte
-> (`cargo test --test spec_vectors` with a sage-spec checkout). Live
-> interoperability with the Go core over the wire has not been exercised yet;
-> the tracking plan is in
-> [sage/docs/refactoring/v2/RS_SAGE_CORE_ALIGNMENT.md](https://github.com/SAGE-X-project/sage/blob/main/docs/refactoring/v2/RS_SAGE_CORE_ALIGNMENT.md).
+> **Status.** This crate does not claim a conformance level of
+> [SAGE 0.9.0-draft.1.1](https://github.com/SAGE-X-project/sage-spec/tree/main/v1)
+> yet. Its tests pass all 116 vectors of the Verifier level (chapters 01, 02,
+> 03, 06 and 07): `crypto` 18, `jcs` 15, `rfc9421` 39 and `did` 44. CI runs them
+> through the Rust API, and `rfc9421` and `did` also through C and WebAssembly.
+> The Peer level (HPKE, sessions and the transport envelope) comes later.
+> The modules whose names end in `010` are separate work on SAGE 0.10.0.
 
 ## Features
 
@@ -21,8 +21,8 @@ Core cryptographic library for SAGE (Secure Agent Guarantee Engine) written in R
 
 - **RFC 9421 HTTP Message Signatures** (sage-spec profile)
   - Request signing with `Content-Digest`, `nonce` and DID `keyid`; response signing bound to the request (`;req`)
-  - Verification policies (`VerifyOptions::strict_request` / `strict_response`), replay guard, freshness window
-  - Derived components including `@query-param`; identifiers `ed25519`, `es256k`, `ecdsa-p256-sha256`
+  - Verification with the key that the registry record of the signer gives, a time window and a replay guard. The host reads the registry (`did::RecordResolver`)
+  - Algorithm identifiers `ed25519`, `es256k`, `ecdsa-p256-sha256`
 
 - **HPKE & Secure Communication (Phase 4)** 🆕
   - HPKE handshake per sage-spec 04: RFC 9180 base mode (X25519-HKDF-SHA256, ChaCha20-Poly1305, export), E2E X25519 combiner, signed JCS envelope with ACK tag
@@ -31,66 +31,108 @@ Core cryptographic library for SAGE (Secure Agent Guarantee Engine) written in R
 
 - **did:sage and A2A agent cards** (sage-spec 06, 07)
   - `did:sage:<ethereum|solana>:<identifier>` parsing with chain aliases
-  - Key proof of possession (`SAGE-PoP:`), agent card proof over JCS
+  - Key proof of possession (`SAGE-PoP:`)
+  - Agent cards: signed from the registry record of an agent and verified against it
   - DID Document helpers and memory resolvers
   - Registry-backed resolution is provided by the Go core and gateway, not by this crate
 
 
 - **Key Formats & Serialization**
-  - JWK (JSON Web Key) import/export
-  - PEM/DER format support
-  - Raw byte key handling
+  - Import of keys from raw bytes
+  - Export as raw bytes, PEM (raw bytes in PEM armor), DER (SubjectPublicKeyInfo and PKCS#8) and, except for secp256k1, JWK. The crate does not read these formats
   - Secure key storage utilities
 
 - **Multi-platform Support**
-  - Native Rust library (no_std compatible core)
+  - Native Rust library
   - C FFI bindings for Go/C integration
   - WebAssembly for browser/Node.js
   - Cross-platform build support (Linux, macOS, Windows)
 
-- **Production Security (Phase 6)** 🆕
-  - AES-256-GCM authenticated encryption (NIST SP 800-38D)
-  - Constant-time cryptographic operations
-  - Secure memory clearing with Zeroizing
-  - Cryptographically secure RNG (OsRng)
-  - Forward secrecy with ephemeral keys
-  - Replay protection with nonce tracking
-  - Security audited dependencies
-  - Comprehensive test coverage (207 tests)
+- **Key and secret handling**
+  - Key generation and nonces from the random number generator of the operating system
+  - Session keys and handshake secrets are held in buffers that are zeroized on drop
+  - Handshake tags and MACs are compared in constant time
 
 ## Usage
 
 ### Rust
 
 ```rust
-use sage_crypto_core::{KeyPair, KeyType};
-use sage_crypto_core::crypto::Signer;
-
-// Generate a new key pair
-let keypair = KeyPair::generate(KeyType::Ed25519)?;
-
-// Sign a message
-let message = b"Hello, SAGE!";
-let signature = keypair.sign(message)?;
-
-// Verify signature
-let is_valid = keypair.verify(message, &signature)?;
-
-// Export keys in different formats
+use sage_crypto_core::crypto::{Signer, Verifier};
 use sage_crypto_core::formats::{KeyExporter, KeyFormat};
-let jwk = keypair.public_key().export(KeyFormat::Jwk)?;
-let pem = keypair.public_key().to_pem()?;
+use sage_crypto_core::{KeyPair, KeyType};
 
-// HTTP Message Signatures (RFC 9421)
-use sage_crypto_core::rfc9421::{HttpSigner, SignatureParams};
-let params = SignatureParams {
-    key_id: Some("my-key".to_string()),
-    alg: Some("ed25519".to_string()),
-    created: Some(chrono::Utc::now().timestamp()),
-    ..Default::default()
-};
-// Note: HttpSigner implementation depends on specific use case
+fn main() -> sage_crypto_core::Result<()> {
+    // Generate a new key pair
+    let keypair = KeyPair::generate(KeyType::Ed25519)?;
+
+    // Sign a message
+    let message = b"Hello, SAGE!";
+    let signature = keypair.sign(message)?;
+
+    // Verify the signature: an error when it does not verify
+    keypair.verify(message, &signature)?;
+    assert!(keypair.verify(b"Hello!", &signature).is_err());
+
+    // Export the public key in different formats
+    let jwk = keypair.public_key().export(KeyFormat::Jwk)?;
+    let pem = keypair.public_key().to_pem()?;
+    println!("{}\n{pem}", String::from_utf8_lossy(&jwk));
+    Ok(())
+}
 ```
+
+HTTP message signatures (RFC 9421):
+
+```rust
+use http::{Request, StatusCode};
+use sage_crypto_core::did::RecordResolver;
+use sage_crypto_core::rfc9421::{external_uri, Expect, HttpSigner, HttpVerifier, VerifierSettings};
+use sage_crypto_core::{KeyPair, Result};
+use std::sync::Arc;
+
+/// A client signs its request.
+fn sign(keypair: KeyPair, request: Request<Vec<u8>>) -> Result<Request<Vec<u8>>> {
+    let signer = HttpSigner::new(keypair).with_key_id("did:sage:ethereum:0xabc#key-1");
+    let body = request.body().clone();
+    signer.sign_request(request, Some(&body))
+}
+
+/// A server makes one verifier when the process starts and keeps it: it remembers
+/// the nonces, and refuses requests that were created before it (plus the clock
+/// skew). `registry` reads the record of an agent.
+fn verifier(registry: Arc<dyn RecordResolver>) -> Result<HttpVerifier> {
+    let settings = VerifierSettings {
+        authorities: vec!["agent-b.example".into()],
+        ..VerifierSettings::default()
+    };
+    HttpVerifier::new(registry, settings)
+}
+
+/// For every request, with the whole body as received.
+fn verify(verifier: &HttpVerifier, mut request: Request<Vec<u8>>) -> Result<StatusCode> {
+    *request.uri_mut() = external_uri("https://agent-b.example", request.uri())?;
+    match verifier.verify_request(&request, request.body(), &Expect::default()) {
+        Ok(verified) => {
+            println!("signed by {}", verified.signer());
+            Ok(StatusCode::OK)
+        }
+        // The body of the answer is "authentication failed" in every case.
+        Err(refused) => {
+            eprintln!("{}: {}", refused.reason(), refused.detail());
+            Ok(StatusCode::UNAUTHORIZED)
+        }
+    }
+}
+```
+
+A client calls `verify_response(&response, body, &request, &responder, &expect)`,
+where `responder` is the DID that it sent the request to. A server verifies the
+request before it signs the response with `sign_response(response, &request,
+body)`. The replay store of
+`HttpVerifier::new` holds 16,384 nonces of one signer and 131,072 in all for 600
+seconds each, which allows about 27 and 218 requests per second; a busier service
+uses `MemoryReplayGuard::with_limits`.
 
 ### FFI (C API for Go integration)
 
@@ -151,7 +193,92 @@ const hash = sha256(message);
 const randomId = generateRandomHex(16);
 const hexString = bytesToHex(message);
 const bytes = hexToBytes("48656c6c6f");
+
+// Give the memory of the objects back
+signature.free();
+keypair.free();
 ```
+
+Bytes are always a `Uint8Array` (a Node `Buffer` is one). An `ArrayBuffer`, a
+`Blob` or an array of numbers throws an error: write `new Uint8Array(buffer)`.
+
+Every object of the package holds memory of the WebAssembly module until you call
+`free()`, also one that a function returns and the error that it throws. No
+function frees its arguments. Call `free()` in a `finally` block for what you make
+for one message, and keep what you use again, such as a signer or the replay
+guard. Do not use an object after `free()`.
+
+### Verifying messages and agent cards from C and WebAssembly
+
+The library reads no registry. The host reads the registry record of an agent
+and passes it as JSON, with the time of the read and the present time. Nothing
+has a default: a value that is missing or out of range is an error.
+
+| | C | WebAssembly |
+|---|---|---|
+| Who says it signed this? | `sage_http_claimed_signer` | `claimedSigner` |
+| Verify a request | `sage_http_check_request` | `checkRequest` |
+| Verify the response to a request | `sage_http_check_response` | `checkResponse` |
+| Verify an agent card | `sage_card_check` | `verifyAgentCard` |
+| The keys of an agent | `sage_record_evaluate` | `evaluateRecord` |
+
+```javascript
+import * as sage from './pkg/sage_crypto_core.js';
+
+// Once, when the process starts: it remembers the nonces, and refuses requests
+// that were created before it (plus the clock skew).
+const now = () => Date.now() / 1000;
+// The limits allow about 27 requests per second of one signer and 218 in all.
+const guard = new sage.WasmReplayGuard(now(), 16384, 131072);
+
+// For every request. `url` has the origin that the server is configured with.
+// `headers` is an array of [name, value] with every line as received, and `body`
+// a Uint8Array with the whole body, such as
+// `new Uint8Array(await request.arrayBuffer())`.
+function verify(method, url, headers, body, readRecord) {
+  const lines = JSON.stringify(headers);
+  const signer = sage.claimedSigner(lines); // not verified yet
+  const { json, readAt } = readRecord(signer);
+  const made = [];
+  const keep = (object) => {
+    made.push(object);
+    return object;
+  };
+  try {
+    sage.checkRequest(
+      guard,
+      keep(new sage.WasmHttpRequest(method, url, lines, body)),
+      keep(new sage.WasmHttpCheck(signer, now(), 300, 60)),
+      keep(new sage.WasmRecord(json, readAt, 60)),
+    );
+  } finally {
+    made.forEach((object) => object.free());
+  }
+  return signer; // now it is
+}
+
+// Why a request was refused, for the local log only. The answer is 401 and
+// `authentication failed` in every case.
+function whyRefused(error) {
+  const why = `${error.reason ?? error.message}: ${error.detail ?? ''}`;
+  error.free?.(); // an error of the package
+  return why;
+}
+```
+
+`verifyAgentCard` and `jcsCanonicalizeSigned` take the received JSON as bytes too.
+Pass those of the body, `new Uint8Array(await response.arrayBuffer())`, and not
+`text()`, which drops a byte order mark and replaces what is not UTF-8.
+
+`claimedSigner` is for requests. A client knows which agent answers and passes
+that DID to `checkResponse`, not the one that the response names. `readAt` is in
+whole seconds, rounded down; `now` has its fraction.
+
+When a check throws, answer 401 and `authentication failed`, and write
+`error.reason` and `error.detail` to the local log only. An error without a
+`reason` is a fault of the host and not of the peer. In C, the same text is
+in `sage_last_error`; `examples/ffi/basic.c` shows a whole check. The members of
+the record are listed at `SageRecord` in `include/sage_crypto.h`.
 
 ## Building
 
@@ -220,8 +347,15 @@ cargo test --test security_tests
 # Run edge case tests
 cargo test --test edge_cases
 
-# Run RFC 9421 compliance tests
-cargo test --test rfc9421_compliance
+# Run HTTP signature verification tests
+cargo test --test rfc9421_verification
+
+# Run the vectors of the Verifier level, from a checkout of sage-spec
+SAGE_SPEC_V1_VECTORS=../sage-spec/v1/vectors cargo test --test verifier_level_vectors
+# ... through C
+SAGE_SPEC_V1_VECTORS=../sage-spec/v1/vectors cargo test --features ffi --test ffi_checks
+# ... through WebAssembly in Node, after wasm-pack build
+SAGE_SPEC_V1_VECTORS=../sage-spec/v1/vectors node --test tests/wasm/*.test.mjs
 ```
 
 ## Integration with Go
@@ -300,7 +434,6 @@ Run with `cargo run --example <name>`:
 - **FFI Example**: `examples/ffi/basic.c` - Complete C integration example
 - **WASM Example**: `examples/wasm/index.html` - Browser-based cryptographic operations
 - **Advanced WASM**: `examples/wasm/advanced.html` - HTTP signing and advanced features
-- **Python Integration**: `examples/python/basic_usage.py` - Python FFI bindings
 
 ## Performance
 
@@ -321,7 +454,6 @@ Detailed performance benchmarks:
 | Secp256k1 Sign | ~31.4 µs | ECDSA |
 | HPKE Handshake | ~119 µs | Full handshake |
 | Session Create | ~6.9 µs | From exporter secret |
-| AES-256-GCM Encrypt | ~1-2 µs | Hardware accelerated |
 
 Run benchmarks: `cargo bench`
 
@@ -329,11 +461,8 @@ Run benchmarks: `cargo bench`
 
 ### Security Policy
 
-Please review our [Security Policy](SECURITY.md) for:
-- Reporting vulnerabilities responsibly
-- Known security issues and mitigations
-- Security best practices
-- Supported versions
+The [Security Policy](SECURITY.md) says how to report a vulnerability in
+private and which versions get fixes.
 
 ### Scope (2026-09)
 
@@ -346,22 +475,8 @@ on-chain resolution is done by the Go core. Removing them also dropped the
 crypto alignment step (it is optional in sage-spec and carried the only
 remaining advisory, RUSTSEC-2023-0071).
 
-### Security Audit
+### Checks
 
-**Last Audit**: 2025-10-14 (Phase 6.2 + Vulnerability Fix)
-
-**Status**: ✅ All vulnerabilities resolved
-
-**Key Findings**:
-- ✅ Core cryptographic libraries: No vulnerabilities
-- ✅ Constant-time operations: Properly implemented
-- ✅ Memory safety: Zeroizing used correctly
-- ✅ RNG: Cryptographically secure (OsRng)
-- ✅ Dependencies: RUSTSEC-2025-0009 resolved (blockchain feature removed)
-
-**Full Report**: See `docs/security_audit_phase6_2.md`
-
-**Tools Used**:
 ```bash
 # Check for dependency vulnerabilities
 cargo audit
@@ -381,7 +496,7 @@ at your option.
 
 ## Contributing
 
-Contributions are welcome! Please read our [Contributing Guide](CONTRIBUTING.md) for details.
+Contributions are welcome. Open an issue or a pull request.
 
 ## SAGE 0.10.0 record session
 

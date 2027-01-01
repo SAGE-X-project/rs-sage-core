@@ -7,19 +7,15 @@
 //! are owned by the library and freed with `sage_http_headers_free`.
 
 use super::*;
-use crate::rfc9421::{HttpSigner, HttpVerifier, VerifyOptions};
+use crate::bindings;
+use crate::error::Result;
+use crate::rfc9421::HttpSigner;
 use ::http::{Request, Response};
 use std::ffi::CStr;
-use std::time::Duration;
 
 /// Opaque handle for HTTP signer
 pub struct SageHttpSigner {
     inner: HttpSigner,
-}
-
-/// Opaque handle for HTTP verifier
-pub struct SageHttpVerifier {
-    inner: HttpVerifier,
 }
 
 /// HTTP request view for FFI
@@ -33,7 +29,7 @@ pub struct SageHttpRequest {
     pub headers: *const SageHttpHeader,
     /// Number of headers
     pub headers_count: size_t,
-    /// Body bytes (may be NULL)
+    /// Body bytes (may be NULL when `body_len` is 0)
     pub body: *const c_uchar,
     /// Body length
     pub body_len: size_t,
@@ -48,7 +44,7 @@ pub struct SageHttpResponse {
     pub headers: *const SageHttpHeader,
     /// Number of headers
     pub headers_count: size_t,
-    /// Body bytes (may be NULL)
+    /// Body bytes (may be NULL when `body_len` is 0)
     pub body: *const c_uchar,
     /// Body length
     pub body_len: size_t,
@@ -63,22 +59,7 @@ pub struct SageHttpHeader {
     pub value: *const c_char,
 }
 
-/// Verification policy for FFI. `strict` enables the sage-spec strict
-/// request or response policy; `max_age_secs < 0` disables the age check;
-/// `expected_did` may be NULL.
-#[repr(C)]
-pub struct SageVerifyOptions {
-    /// Non-zero for the strict policy
-    pub strict: c_int,
-    /// Maximum signature age in seconds; negative disables the check
-    pub max_age_secs: i64,
-    /// DID the `keyid` must carry (NULL to skip)
-    pub expected_did: *const c_char,
-    /// Non-zero to skip the replay check
-    pub disable_replay_check: c_int,
-}
-
-unsafe fn c_str<'a>(p: *const c_char) -> Option<&'a str> {
+pub(super) unsafe fn c_str<'a>(p: *const c_char) -> Option<&'a str> {
     if p.is_null() {
         None
     } else {
@@ -86,103 +67,85 @@ unsafe fn c_str<'a>(p: *const c_char) -> Option<&'a str> {
     }
 }
 
-unsafe fn headers_of(
+fn invalid(detail: &str) -> Error {
+    Error::InvalidInput(detail.into())
+}
+
+pub(super) unsafe fn bytes_of<'a>(p: *const c_char, what: &str) -> Result<&'a [u8]> {
+    if p.is_null() {
+        Err(invalid(&format!("{what} is NULL")))
+    } else {
+        Ok(CStr::from_ptr(p).to_bytes())
+    }
+}
+
+pub(super) unsafe fn header_lines<'a>(
     ptr: *const SageHttpHeader,
     count: size_t,
-) -> Result<Vec<(String, String)>, SageResult> {
+) -> Result<Vec<(&'a [u8], &'a [u8])>> {
     if count == 0 {
         return Ok(Vec::new());
     }
     if ptr.is_null() {
-        return Err(fail_with(SageErrorCode::InvalidInput, "headers is NULL"));
+        return Err(invalid("headers is NULL"));
     }
-    let mut out = Vec::with_capacity(count);
-    for h in slice::from_raw_parts(ptr, count) {
-        let (Some(n), Some(v)) = (c_str(h.name), c_str(h.value)) else {
-            return Err(fail_with(
-                SageErrorCode::InvalidInput,
-                "invalid header string",
-            ));
-        };
-        out.push((n.to_string(), v.to_string()));
-    }
-    Ok(out)
+    slice::from_raw_parts(ptr, count)
+        .iter()
+        .map(|header| {
+            Ok((
+                bytes_of(header.name, "a header name")?,
+                bytes_of(header.value, "a header value")?,
+            ))
+        })
+        .collect()
 }
 
-unsafe fn body_of(ptr: *const c_uchar, len: size_t) -> Vec<u8> {
-    if ptr.is_null() || len == 0 {
-        Vec::new()
+/// Bytes may be NULL when there are none.
+pub(super) unsafe fn bytes_at<'a>(
+    ptr: *const c_uchar,
+    len: size_t,
+    what: &str,
+) -> Result<&'a [u8]> {
+    if len == 0 {
+        Ok(&[])
+    } else if ptr.is_null() {
+        Err(invalid(&format!("{what} is NULL")))
     } else {
-        slice::from_raw_parts(ptr, len).to_vec()
+        Ok(slice::from_raw_parts(ptr, len))
     }
 }
 
-unsafe fn build_request(r: &SageHttpRequest) -> Result<Request<Vec<u8>>, SageResult> {
-    let (Some(method), Some(uri)) = (c_str(r.method), c_str(r.uri)) else {
-        return Err(fail_with(SageErrorCode::InvalidInput, "method/uri missing"));
-    };
-    let mut b = Request::builder().method(method).uri(uri);
-    for (n, v) in headers_of(r.headers, r.headers_count)? {
-        b = b.header(n, v);
-    }
-    b.body(body_of(r.body, r.body_len)).map_err(|e| {
-        fail_with(
-            SageErrorCode::InvalidInput,
-            &format!("invalid request: {e}"),
-        )
-    })
+/// A request that is not one of HTTP is a refusal; NULL is a fault of the
+/// caller.
+pub(super) unsafe fn request_of(r: &SageHttpRequest) -> Result<Request<&[u8]>> {
+    let (method, uri) = (bytes_of(r.method, "method")?, bytes_of(r.uri, "uri")?);
+    let headers = bindings::header_map(header_lines(r.headers, r.headers_count)?)?;
+    let body = bytes_at(r.body, r.body_len, "the body")?;
+    Ok(bindings::request(method, uri, headers, body)?)
 }
 
-unsafe fn build_response(r: &SageHttpResponse) -> Result<Response<Vec<u8>>, SageResult> {
-    let mut b = Response::builder().status(r.status as u16);
-    for (n, v) in headers_of(r.headers, r.headers_count)? {
-        b = b.header(n, v);
-    }
-    b.body(body_of(r.body, r.body_len)).map_err(|e| {
-        fail_with(
-            SageErrorCode::InvalidInput,
-            &format!("invalid response: {e}"),
-        )
-    })
+/// See [`request_of`].
+pub(super) unsafe fn response_of(r: &SageHttpResponse) -> Result<Response<&[u8]>> {
+    let headers = bindings::header_map(header_lines(r.headers, r.headers_count)?)?;
+    let body = bytes_at(r.body, r.body_len, "the body")?;
+    Ok(bindings::response(r.status.into(), headers, body)?)
 }
 
-unsafe fn options_of(o: *const SageVerifyOptions, response: bool) -> VerifyOptions {
-    let mut opts = if o.is_null() {
-        VerifyOptions::default()
-    } else if (*o).strict != 0 {
-        if response {
-            VerifyOptions::strict_response()
-        } else {
-            VerifyOptions::strict_request()
-        }
-    } else {
-        VerifyOptions::default()
-    };
-    if !o.is_null() {
-        let o = &*o;
-        if o.max_age_secs < 0 {
-            opts = opts.without_age_check();
-        } else {
-            opts.max_age = Some(Duration::from_secs(o.max_age_secs as u64));
-        }
-        if let Some(did) = c_str(o.expected_did) {
-            opts.expected_did = Some(did.to_string());
-        }
-        opts.disable_replay_check = o.disable_replay_check != 0;
+/// What a signer cannot sign is a fault of the caller.
+fn unsigned(e: Error) -> SageResult {
+    match e {
+        Error::Rejected(refused) => fail(invalid(refused.detail())),
+        e => fail(e),
     }
-    opts
 }
 
 /// Write the headers added by signing into caller-provided entries.
 unsafe fn emit_headers(
-    original: &[(String, String)],
+    had_digest: bool,
     signed: &::http::HeaderMap,
     out: *mut SageHttpHeader,
     out_count: *mut size_t,
 ) -> SageResult {
-    let had_digest = original
-        .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case("content-digest"));
     let mut names: Vec<&str> = Vec::new();
     if !had_digest && signed.contains_key("content-digest") {
         names.push("content-digest");
@@ -191,25 +154,28 @@ unsafe fn emit_headers(
     names.push("signature");
     if names.len() > *out_count {
         *out_count = names.len();
-        return fail_with(
-            SageErrorCode::InvalidInput,
-            "output header buffer too small",
-        );
+        return too_small();
     }
-    for (i, name) in names.iter().enumerate() {
-        let value = signed
-            .get(*name)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+    let mut headers = Vec::with_capacity(names.len());
+    for name in names {
+        let Some(value) = signed.get(name).and_then(|v| v.to_str().ok()) else {
+            return fail_with(
+                SageErrorCode::InvalidInput,
+                &format!("{name} is not visible ASCII"),
+            );
+        };
+        headers.push((name, value));
+    }
+    for (i, (name, value)) in headers.iter().enumerate() {
         (*out.add(i)).name = string_to_c(name);
         (*out.add(i)).value = string_to_c(value);
     }
-    *out_count = names.len();
+    *out_count = headers.len();
     SageErrorCode::Success.into()
 }
 
-/// Create a new HTTP signer. The `keyid` parameter defaults to the key id;
-/// set the agent DID with `sage_http_signer_set_key_id`.
+/// Create a new HTTP signer. Set the DID of the agent with
+/// `sage_http_signer_set_key_id` before you sign.
 ///
 /// # Safety
 /// `keypair` and `out_signer` must be valid pointers.
@@ -219,7 +185,7 @@ pub unsafe extern "C" fn sage_http_signer_new(
     out_signer: *mut *mut SageHttpSigner,
 ) -> SageResult {
     if keypair.is_null() || out_signer.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
     let signer = HttpSigner::new((*keypair).inner.clone());
     *out_signer = Box::into_raw(Box::new(SageHttpSigner { inner: signer }));
@@ -236,7 +202,7 @@ pub unsafe extern "C" fn sage_http_signer_set_key_id(
     key_id: *const c_char,
 ) -> SageResult {
     if signer.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
     let Some(key_id) = c_str(key_id) else {
         return fail_with(SageErrorCode::InvalidInput, "key_id is not a valid string");
@@ -276,26 +242,17 @@ pub unsafe extern "C" fn sage_http_signer_sign_request(
         || out_signed_headers.is_null()
         || out_headers_count.is_null()
     {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
-    let request = &*request;
-    let original = match headers_of(request.headers, request.headers_count) {
-        Ok(h) => h,
-        Err(code) => return code,
+    let request = match request_of(&*request) {
+        Ok(request) => request,
+        Err(e) => return unsigned(e),
     };
-    let http_request = match build_request(request) {
-        Ok(r) => r,
-        Err(code) => return code,
-    };
-    let body = http_request.body().clone();
-    let body_opt = if body.is_empty() {
-        None
-    } else {
-        Some(body.as_slice())
-    };
-    match (*signer).inner.sign_request(http_request, body_opt) {
+    let had_digest = request.headers().contains_key("content-digest");
+    let body = *request.body();
+    match (*signer).inner.sign_request(request, Some(body)) {
         Ok(signed) => emit_headers(
-            &original,
+            had_digest,
             signed.headers(),
             out_signed_headers,
             out_headers_count,
@@ -305,7 +262,12 @@ pub unsafe extern "C" fn sage_http_signer_sign_request(
 }
 
 /// Sign a response bound to the request it answers (reference responder
-/// component set). Returns the headers to add to the response.
+/// component set). Returns the headers to add to the response. `request` is the
+/// signed request as received, with its body.
+///
+/// Verify the request first (`sage_http_check_request`). This function checks
+/// the form of the signature fields of `request` and that the body matches
+/// `Content-Digest`, not the signature.
 ///
 /// # Safety
 /// All pointers must be valid; `out_signed_headers` must have room for
@@ -324,143 +286,25 @@ pub unsafe extern "C" fn sage_http_signer_sign_response(
         || out_signed_headers.is_null()
         || out_headers_count.is_null()
     {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
-    let response = &*response;
-    let original = match headers_of(response.headers, response.headers_count) {
-        Ok(h) => h,
-        Err(code) => return code,
+    let (request, response) = match (request_of(&*request), response_of(&*response)) {
+        (Ok(request), Ok(response)) => (request, response),
+        (Err(e), _) | (_, Err(e)) => return unsigned(e),
     };
-    let (req, resp) = match (build_request(&*request), build_response(response)) {
-        (Ok(r), Ok(s)) => (r, s),
-        (Err(code), _) | (_, Err(code)) => return code,
-    };
-    let body = resp.body().clone();
-    let body_opt = if body.is_empty() {
-        None
-    } else {
-        Some(body.as_slice())
-    };
-    match (*signer).inner.sign_response(resp, &req, body_opt) {
+    let had_digest = response.headers().contains_key("content-digest");
+    let body = *response.body();
+    match (*signer)
+        .inner
+        .sign_response(response, &request, Some(body))
+    {
         Ok(signed) => emit_headers(
-            &original,
+            had_digest,
             signed.headers(),
             out_signed_headers,
             out_headers_count,
         ),
         Err(e) => fail(e),
-    }
-}
-
-/// Create a new HTTP verifier for `public_key` (with an in-memory replay guard).
-///
-/// # Safety
-/// `public_key` and `out_verifier` must be valid pointers.
-#[no_mangle]
-pub unsafe extern "C" fn sage_http_verifier_new(
-    public_key: *const SagePublicKey,
-    out_verifier: *mut *mut SageHttpVerifier,
-) -> SageResult {
-    if public_key.is_null() || out_verifier.is_null() {
-        return SageErrorCode::InvalidInput.into();
-    }
-    let verifier = HttpVerifier::new((*public_key).inner.clone());
-    *out_verifier = Box::into_raw(Box::new(SageHttpVerifier { inner: verifier }));
-    SageErrorCode::Success.into()
-}
-
-/// Free an HTTP verifier
-///
-/// # Safety
-/// `verifier` must have been returned by `sage_http_verifier_new` or be NULL.
-#[no_mangle]
-pub unsafe extern "C" fn sage_http_verifier_free(verifier: *mut SageHttpVerifier) {
-    if !verifier.is_null() {
-        let _ = Box::from_raw(verifier);
-    }
-}
-
-/// Verify a request with the default options (see
-/// `sage_http_verifier_verify_request_with` for the strict policy).
-///
-/// # Safety
-/// `verifier` and `request` must be valid pointers.
-#[no_mangle]
-pub unsafe extern "C" fn sage_http_verifier_verify_request(
-    verifier: *const SageHttpVerifier,
-    request: *const SageHttpRequest,
-) -> SageResult {
-    sage_http_verifier_verify_request_with(verifier, request, ptr::null())
-}
-
-/// Verify a request with explicit options. The body of `request` is
-/// checked against `Content-Digest` when it is covered.
-///
-/// # Safety
-/// `verifier` and `request` must be valid; `options` may be NULL.
-#[no_mangle]
-pub unsafe extern "C" fn sage_http_verifier_verify_request_with(
-    verifier: *const SageHttpVerifier,
-    request: *const SageHttpRequest,
-    options: *const SageVerifyOptions,
-) -> SageResult {
-    if verifier.is_null() || request.is_null() {
-        return SageErrorCode::InvalidInput.into();
-    }
-    let req = match build_request(&*request) {
-        Ok(r) => r,
-        Err(code) => return code,
-    };
-    let body = req.body().clone();
-    let body_opt = if body.is_empty() {
-        None
-    } else {
-        Some(body.as_slice())
-    };
-    let opts = options_of(options, false);
-    match (*verifier).inner.verify_request_with(&req, body_opt, &opts) {
-        Ok(()) => SageErrorCode::Success.into(),
-        Err(e) => {
-            let msg = format!("{e}");
-            fail_with(SageErrorCode::VerificationFailed, &msg)
-        }
-    }
-}
-
-/// Verify a response against the request it answers.
-///
-/// # Safety
-/// `verifier`, `request` and `response` must be valid; `options` may be NULL.
-#[no_mangle]
-pub unsafe extern "C" fn sage_http_verifier_verify_response(
-    verifier: *const SageHttpVerifier,
-    request: *const SageHttpRequest,
-    response: *const SageHttpResponse,
-    options: *const SageVerifyOptions,
-) -> SageResult {
-    if verifier.is_null() || request.is_null() || response.is_null() {
-        return SageErrorCode::InvalidInput.into();
-    }
-    let (req, resp) = match (build_request(&*request), build_response(&*response)) {
-        (Ok(r), Ok(s)) => (r, s),
-        (Err(code), _) | (_, Err(code)) => return code,
-    };
-    let body = resp.body().clone();
-    let body_opt = if body.is_empty() {
-        None
-    } else {
-        Some(body.as_slice())
-    };
-    let opts = options_of(options, true);
-    match (*verifier)
-        .inner
-        .verify_response(&resp, &req, body_opt, &opts)
-    {
-        Ok(()) => SageErrorCode::Success.into(),
-        Err(e) => {
-            let msg = format!("{e}");
-            fail_with(SageErrorCode::VerificationFailed, &msg)
-        }
     }
 }
 
@@ -482,6 +326,261 @@ pub unsafe extern "C" fn sage_http_headers_free(headers: *mut SageHttpHeader, co
                 let _ = CString::from_raw(header.value as *mut c_char);
                 header.value = ptr::null();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{KeyPair, KeyType};
+    use crate::did::Did;
+    use crate::rfc9421::{verifier_for_tests, Expect};
+    use ::http::HeaderMap;
+    use std::result::Result;
+
+    const DID: &str = "did:sage:ethereum:0x1111111111111111111111111111111111111111";
+    const BODY: &[u8] = b"{\"amount\":1}";
+    const OK: SageResult = SageErrorCode::Success as SageResult;
+    const INVALID: SageResult = SageErrorCode::InvalidInput as SageResult;
+    /// A body as C passes it.
+    type Body = (*const c_uchar, size_t);
+
+    /// Headers as C strings, with the views that point to them.
+    struct CHeaders {
+        _strings: Vec<(CString, CString)>,
+        views: Vec<SageHttpHeader>,
+    }
+
+    impl CHeaders {
+        fn new(map: &HeaderMap) -> Self {
+            let strings: Vec<_> = map
+                .iter()
+                .map(|(n, v)| {
+                    (
+                        CString::new(n.as_str()).unwrap(),
+                        CString::new(v.as_bytes()).unwrap(),
+                    )
+                })
+                .collect();
+            let views = strings
+                .iter()
+                .map(|(n, v)| SageHttpHeader {
+                    name: n.as_ptr(),
+                    value: v.as_ptr(),
+                })
+                .collect();
+            Self {
+                _strings: strings,
+                views,
+            }
+        }
+    }
+
+    fn headers(lines: &[(&'static str, &str)]) -> HeaderMap {
+        lines
+            .iter()
+            .map(|(name, value)| {
+                let value = ::http::HeaderValue::from_bytes(value.as_bytes()).unwrap();
+                (::http::HeaderName::from_static(name), value)
+            })
+            .collect()
+    }
+
+    /// Signs with the C functions and adds the headers to `message`.
+    fn sign(
+        key: &KeyPair,
+        key_id: &str,
+        message: &mut HeaderMap,
+        run: impl Fn(*const SageHttpSigner, *mut SageHttpHeader, *mut size_t) -> SageResult,
+    ) -> SageResult {
+        let key = SageKeyPair { inner: key.clone() };
+        let key_id = CString::new(key_id).unwrap();
+        let mut signer = ptr::null_mut();
+        let mut out = [const {
+            SageHttpHeader {
+                name: ptr::null(),
+                value: ptr::null(),
+            }
+        }; 3];
+        let mut count = out.len();
+        unsafe {
+            assert_eq!(sage_http_signer_new(&key, &mut signer), OK);
+            assert_eq!(sage_http_signer_set_key_id(signer, key_id.as_ptr()), OK);
+            let result = run(signer, out.as_mut_ptr(), &mut count);
+            assert_eq!(out[0].value.is_null(), result != OK);
+            if result == OK {
+                for header in &out[..count] {
+                    let name = ::http::HeaderName::from_static(match c_str(header.name) {
+                        Some("content-digest") => "content-digest",
+                        Some("signature-input") => "signature-input",
+                        _ => "signature",
+                    });
+                    message.insert(name, c_str(header.value).unwrap().parse().unwrap());
+                }
+            }
+            sage_http_headers_free(out.as_mut_ptr(), out.len());
+            sage_http_signer_free(signer);
+            result
+        }
+    }
+
+    fn sign_request(
+        key: &KeyPair,
+        key_id: &str,
+        uri: &str,
+        lines: &[(&'static str, &str)],
+        body: Body,
+    ) -> Result<Request<&'static [u8]>, SageResult> {
+        let (method, c_uri) = (CString::new("POST").unwrap(), CString::new(uri).unwrap());
+        let mut request = Request::post(uri).body(BODY).unwrap();
+        *request.headers_mut() = headers(lines);
+        let given = CHeaders::new(request.headers());
+        let view = SageHttpRequest {
+            method: method.as_ptr(),
+            uri: c_uri.as_ptr(),
+            headers: given.views.as_ptr(),
+            headers_count: given.views.len(),
+            body: body.0,
+            body_len: body.1,
+        };
+        let sign_one = |signer, out, count| unsafe {
+            sage_http_signer_sign_request(signer, &view, out, count)
+        };
+        match sign(key, key_id, request.headers_mut(), sign_one) {
+            OK => Ok(request),
+            refused => Err(refused),
+        }
+    }
+
+    const URI: &str = "https://agent-b.example/mcp";
+    const FULL: Body = (BODY.as_ptr(), BODY.len());
+
+    #[test]
+    fn a_signed_request_is_one_that_a_verifier_accepts() {
+        for kind in [KeyType::Ed25519, KeyType::Secp256k1, KeyType::P256] {
+            let key = KeyPair::generate(kind).unwrap();
+            let signed =
+                sign_request(&key, DID, URI, &[("content-type", "text/plain")], FULL).unwrap();
+            let did = Did::parse(DID).unwrap();
+            verifier_for_tests()
+                .verify_request_with_known_key(
+                    &signed,
+                    BODY,
+                    &Expect::default(),
+                    &did,
+                    key.public_key(),
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_signed_response_is_one_that_a_verifier_accepts() {
+        let key = KeyPair::generate(KeyType::Ed25519).unwrap();
+        let asked = sign_request(&key, DID, URI, &[], FULL).unwrap();
+        let (method, uri) = (CString::new("POST").unwrap(), CString::new(URI).unwrap());
+        let sent = CHeaders::new(asked.headers());
+        let request = SageHttpRequest {
+            method: method.as_ptr(),
+            uri: uri.as_ptr(),
+            headers: sent.views.as_ptr(),
+            headers_count: sent.views.len(),
+            body: BODY.as_ptr(),
+            body_len: BODY.len(),
+        };
+        for (status, expected) in [(200, OK), (65_736, INVALID), (-1, INVALID)] {
+            let view = SageHttpResponse {
+                status,
+                headers: ptr::null(),
+                headers_count: 0,
+                body: BODY.as_ptr(),
+                body_len: BODY.len(),
+            };
+            let mut response = Response::new(());
+            let sign_one = |signer, out, count| unsafe {
+                sage_http_signer_sign_response(signer, &request, &view, out, count)
+            };
+            let result = sign(&key, DID, response.headers_mut(), sign_one);
+            assert_eq!(result, expected, "{status}");
+            if result == OK {
+                let did = Did::parse(DID).unwrap();
+                let verifier = verifier_for_tests();
+                let expect = Expect::default();
+                verifier
+                    .verify_response_with_known_key(
+                        &response,
+                        BODY,
+                        &asked,
+                        &expect,
+                        &did,
+                        key.public_key(),
+                    )
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_digest_that_the_request_has_is_not_given_back() {
+        let key = KeyPair::generate(KeyType::Ed25519).unwrap();
+        let digest = crate::rfc9421::content_digest(BODY);
+        for (lines, lines_of_digest) in [(vec![], 1), (vec![("content-digest", &*digest)], 0)] {
+            let mut request = Request::post(URI).body(BODY).unwrap();
+            *request.headers_mut() = headers(&lines);
+            let added = {
+                let (method, uri) = (c"POST", CString::new(URI).unwrap());
+                let given = CHeaders::new(request.headers());
+                let view = SageHttpRequest {
+                    method: method.as_ptr(),
+                    uri: uri.as_ptr(),
+                    headers: given.views.as_ptr(),
+                    headers_count: given.views.len(),
+                    body: BODY.as_ptr(),
+                    body_len: BODY.len(),
+                };
+                let mut added = HeaderMap::new();
+                let result = sign(&key, DID, &mut added, |signer, out, count| unsafe {
+                    sage_http_signer_sign_request(signer, &view, out, count)
+                });
+                assert_eq!(result, OK);
+                added
+            };
+            assert_eq!(added.len(), 2 + lines_of_digest);
+        }
+    }
+
+    #[test]
+    fn signing_refuses_what_no_verifier_accepts() {
+        let key = KeyPair::generate(KeyType::Ed25519).unwrap();
+        let none: Body = (ptr::null(), 0);
+        let sign = |key_id, uri, lines: &[(&'static str, &str)], body| {
+            sign_request(&key, key_id, uri, lines, body).err()
+        };
+        assert_eq!(sign(DID, URI, &[("x-sage-did", DID)], none), None);
+        for (key_id, uri, lines, body) in [
+            ("key-1", URI, vec![], none),
+            ("did:sage:ethereum:0xé", URI, vec![], none),
+            (DID, "/mcp", vec![], none),
+            (DID, "https://AGENT-B.example/mcp", vec![], none),
+            (
+                DID,
+                URI,
+                vec![("x-sage-did", "did:sage:ethereum:0x2")],
+                none,
+            ),
+            (
+                DID,
+                URI,
+                vec![("x-sage-did", "did:sage:ethereum:0xé")],
+                none,
+            ),
+            (DID, URI, vec![("content-digest", "sha-256=:AAAA:")], FULL),
+            (DID, URI, vec![("signature", "sig1=:AAAA:")], none),
+            (DID, URI, vec![], (ptr::null(), 1)),
+        ] {
+            let result = sign(key_id, uri, &lines, body);
+            assert_eq!(result, Some(INVALID), "{key_id} {uri} {lines:?}");
         }
     }
 }

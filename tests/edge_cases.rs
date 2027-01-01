@@ -49,8 +49,8 @@ fn test_secp256k1_invalid_key_sizes() {
     assert!(result.is_err());
 
     // Test invalid signature
-    let invalid_sig = vec![0xFF; 70]; // Invalid DER
-    let result = secp256k1::signature_from_der(&invalid_sig);
+    let invalid_sig = vec![0xFF; 70];
+    let result = secp256k1::signature_from_bytes(&invalid_sig);
     assert!(result.is_err());
 }
 
@@ -63,20 +63,14 @@ fn test_invalid_signature_formats() {
     let ed_sig_result = ed25519::signature_from_bytes(&valid_sig_bytes);
     assert!(ed_sig_result.is_ok());
 
-    // Test secp256k1 fixed-size signature parsing
-    // Note: All zeros is not a valid signature, so we use a different pattern
-    let mut fixed_sig = vec![0u8; 64];
-    fixed_sig[31] = 1; // Make r = 1
-    fixed_sig[63] = 1; // Make s = 1
-    let _secp_sig_result = secp256k1::signature_from_bytes(&fixed_sig);
-    // This might still fail as 1,1 might not be valid scalars
-    // So we just test that the function doesn't panic
-    let _ = secp256k1::signature_from_bytes(&fixed_sig);
-
-    // Test invalid fixed-size signature
-    let invalid_fixed = vec![0u8; 63]; // Wrong size
-    let result = secp256k1::signature_from_bytes(&invalid_fixed);
-    assert!(result.is_err());
+    // A secp256k1 signature is 65 bytes r || s || v
+    let mut fixed_sig = vec![0u8; 65];
+    fixed_sig[31] = 1; // r = 1
+    fixed_sig[63] = 1; // s = 1
+    assert!(secp256k1::signature_from_bytes(&fixed_sig).is_ok());
+    assert!(secp256k1::signature_from_bytes(&fixed_sig[..64]).is_err());
+    fixed_sig[63] = 0; // s = 0
+    assert!(secp256k1::signature_from_bytes(&fixed_sig).is_err());
 }
 
 #[test]
@@ -122,18 +116,16 @@ fn test_signature_malleability() {
     // Convert to bytes and back
     let sig_bytes = signature.to_bytes();
 
-    // secp256k1 signatures are 65-byte r || s || v; both forms round-trip
+    // secp256k1 signatures are 65-byte r || s || v, and no other form is read
     assert_eq!(sig_bytes.len(), 65);
     let recovered =
         sage_crypto_core::Signature::from_bytes(KeyType::Secp256k1, &sig_bytes).unwrap();
-    let recovered64 =
-        sage_crypto_core::Signature::from_bytes(KeyType::Secp256k1, &sig_bytes[..64]).unwrap();
+    assert!(sage_crypto_core::Signature::from_bytes(KeyType::Secp256k1, &sig_bytes[..64]).is_err());
     let low_s = secp256k1::signature_from_bytes(&sig_bytes).unwrap();
     assert_eq!(&low_s.to_bytes()[..], &sig_bytes[..64]);
 
     use sage_crypto_core::crypto::Verifier;
     assert!(keypair.verify(message, &recovered).is_ok());
-    assert!(keypair.verify(message, &recovered64).is_ok());
 }
 
 #[test]
@@ -183,10 +175,9 @@ fn test_max_size_limits() {
         created: Some(i64::MAX),
         expires: Some(i64::MIN),
         nonce: Some("n".repeat(1000)),
-        tag: Some("t".repeat(1000)),
     };
 
     // Should be able to format without panic
     let formatted = params.to_string();
-    assert!(formatted.len() > 4000); // Should be quite long
+    assert!(formatted.len() > 3000); // Should be quite long
 }

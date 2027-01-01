@@ -4,7 +4,7 @@
 //! digest directly with RFC 6979 (low-S, `r || s || v`) and not the Keccak
 //! convention used elsewhere.
 
-use crate::crypto::{KeyPair, KeyType, PublicKey};
+use crate::crypto::{secp256k1, KeyPair, KeyType, PublicKey, Signature, Verifier as _};
 use crate::error::{Error, Result};
 use sha2::{Digest, Sha256};
 
@@ -47,45 +47,37 @@ pub fn generate_key_pop(did: &str, key_pair: &KeyPair) -> Result<Vec<u8>> {
     }
 }
 
-/// Verify a proof of possession for `key_data` of `key_type` under `did`.
+/// Verify a proof of possession for `key_data` of `key_type` under `did`. Both
+/// are taken exactly as stored in the registry. Key and proof have the
+/// encodings of [`PublicKey::from_bytes`] and [`Signature::from_bytes`].
 pub fn verify_key_pop(did: &str, key_type: KeyType, key_data: &[u8], proof: &[u8]) -> Result<()> {
-    let digest: [u8; 32] = Sha256::digest(pop_challenge(did, key_data).as_bytes()).into();
-    let public = PublicKey::from_bytes(key_type, key_data)?;
-    match (&public, key_type) {
-        (PublicKey::Ed25519(pk), KeyType::Ed25519) => {
-            use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-            let vk = VerifyingKey::from_bytes(pk)
-                .map_err(|_| Error::Verification("invalid Ed25519 key".into()))?;
-            let sig_arr: [u8; 64] = proof
-                .try_into()
-                .map_err(|_| Error::Verification("Ed25519 proof must be 64 bytes".into()))?;
-            vk.verify(&digest, &Signature::from_bytes(&sig_arr))
-                .map_err(|_| Error::Verification("proof of possession failed".into()))
-        }
-        (PublicKey::Secp256k1(pk), KeyType::Secp256k1) => {
-            use k256::ecdsa::signature::hazmat::PrehashVerifier;
-            if proof.len() != 64 && proof.len() != 65 {
-                return Err(Error::Verification(
-                    "secp256k1 proof must be 64 or 65 bytes".into(),
-                ));
-            }
-            let vk = k256::ecdsa::VerifyingKey::from_sec1_bytes(pk)
-                .map_err(|_| Error::Verification("invalid secp256k1 key".into()))?;
-            let sig = k256::ecdsa::Signature::from_slice(&proof[..64])
-                .map_err(|_| Error::Verification("invalid secp256k1 proof".into()))?;
-            let sig = sig.normalize_s();
-            vk.verify_prehash(&digest, &sig)
-                .map_err(|_| Error::Verification("proof of possession failed".into()))
-        }
-        _ => Err(Error::Unsupported(
+    if key_type == KeyType::P256 {
+        return Err(Error::Unsupported(
             "key type has no proof of possession".into(),
-        )),
+        ));
+    }
+    let public = PublicKey::from_bytes(key_type, key_data)?;
+    let proof = Signature::from_bytes(key_type, proof)
+        .map_err(|e| Error::Verification(format!("proof of possession: {e}")))?;
+    let digest: [u8; 32] = Sha256::digest(pop_challenge(did, key_data).as_bytes()).into();
+    let verified = match (&public, &proof) {
+        // The digest is signed directly, without Keccak.
+        (PublicKey::Secp256k1(key), Signature::Secp256k1(signature)) => {
+            secp256k1::verify_digest(key, &digest, signature).is_ok()
+        }
+        _ => public.verify(&digest, &proof).is_ok(),
+    };
+    if verified {
+        Ok(())
+    } else {
+        Err(Error::Verification("proof of possession failed".into()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::Signer as _;
 
     #[test]
     fn rejects_unsupported_keys_and_malformed_proofs() {
@@ -107,6 +99,58 @@ mod tests {
             }
             assert!(verify_key_pop(did, kind, &public, &[0u8; 64]).is_err());
             assert!(verify_key_pop(did, kind, &[], &[0u8; 64]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_proof_has_one_encoding() {
+        let did = "did:sage:ethereum:0xabc";
+        let key = KeyPair::from_private_key_bytes(KeyType::Secp256k1, &[1u8; 32]).unwrap();
+        let proof = generate_key_pop(did, &key).unwrap();
+        let public = key.public_key_bytes();
+        let verify = |proof: &[u8]| verify_key_pop(did, KeyType::Secp256k1, &public, proof);
+        verify(&proof).unwrap();
+
+        let (r, s, v) = (&proof[..32], &proof[32..64], proof[64]);
+        let high = -*k256::ecdsa::Signature::from_slice(&proof[..64])
+            .unwrap()
+            .s();
+        for (name, proof) in [
+            ("64 bytes", proof[..64].to_vec()),
+            ("other v", [r, s, &[v ^ 1]].concat()),
+            ("v + 27", [r, s, &[v + 27]].concat()),
+            ("high s", [r, &high.to_bytes(), &[v ^ 1]].concat()),
+        ] {
+            assert!(
+                matches!(verify(&proof), Err(Error::Verification(_))),
+                "{name}"
+            );
+        }
+
+        // A signature over the challenge is not a proof.
+        let signature = key.sign(pop_challenge(did, &public).as_bytes()).unwrap();
+        assert!(verify(&signature.to_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_challenge_covers_the_key_as_stored() {
+        let did = "did:sage:ethereum:0xabc";
+        let key = k256::ecdsa::SigningKey::from_slice(&[1u8; 32]).unwrap();
+        let full = key.verifying_key().to_sec1_point(false);
+        let compressed = key.verifying_key().to_sec1_point(true);
+        let forms = [
+            compressed.as_bytes(),
+            &full.as_bytes()[1..],
+            full.as_bytes(),
+        ];
+        for stored in forms {
+            let digest = Sha256::digest(pop_challenge(did, stored));
+            let (signature, v) = key.sign_prehash_recoverable(&digest);
+            let proof = [&signature.to_bytes()[..], &[v.to_byte()]].concat();
+            for key_data in forms {
+                let verdict = verify_key_pop(did, KeyType::Secp256k1, key_data, &proof);
+                assert_eq!(verdict.is_ok(), key_data == stored);
+            }
         }
     }
 

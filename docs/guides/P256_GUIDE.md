@@ -8,7 +8,7 @@ P-256 (NIST P-256 / secp256r1) ECDSA는 기업 환경에서 널리 사용되는 
 - FIPS 186-4 준수
 - RFC 6979 (Deterministic ECDSA)
 - JWK 및 PEM 직렬화
-- 압축/비압축 공개키 지원
+- 공개키는 65바이트 비압축 SEC1 형식 하나만 읽습니다
 
 **상태:** ✅ Production Ready (v0.3.0)
 
@@ -75,11 +75,11 @@ let signature = keypair.sign(message)?;
 // 검증
 keypair.verify(message, &signature)?;
 
-// 공개키 (압축, 33 bytes)
+// 공개키 (비압축, 65 bytes). PublicKey::from_bytes가 읽는 형식입니다.
 let pub_key = keypair.public_key_bytes();
 
-// 공개키 (비압축, 65 bytes)
-let pub_key_uncompressed = keypair.public_key_bytes_uncompressed();
+// 공개키 (압축, 33 bytes). 내보내기만 하며 PublicKey::from_bytes는 거절합니다.
+let pub_key_compressed = keypair.public_key_bytes_compressed();
 
 // 개인키 (32 bytes)
 let priv_key = keypair.private_key_bytes();
@@ -186,28 +186,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Example 5: RFC 9421 HTTP 서명
 
+P-256 키는 레지스트리에 등록할 수 없습니다. 받는 쪽은 이미 아는 키를
+`HttpVerifier::verify_request_with_known_key`에 넘겨 검증합니다.
+
 ```rust
-use sage_crypto_core::crypto::{KeyPair, KeyType};
-use sage_crypto_core::rfc9421::{HttpSigner, SignatureComponent};
 use http::Request;
+use sage_crypto_core::crypto::{KeyPair, KeyType};
+use sage_crypto_core::rfc9421::HttpSigner;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let keypair = KeyPair::generate(KeyType::P256)?;
-    let signer = HttpSigner::new(keypair);
+    let signer = HttpSigner::new(keypair).with_key_id("did:sage:ethereum:0xabc");
 
-    let request = Request::builder()
-        .method("POST")
-        .uri("/api/data")
-        .body("request body")?;
+    // URI는 절대 주소여야 합니다.
+    let body = "request body";
+    let request = Request::post("https://agent-b.example/api/data").body(body)?;
 
-    let components = vec![
-        SignatureComponent::Method,
-        SignatureComponent::Path,
-        SignatureComponent::Authority,
-    ];
-
-    let signed_request = signer.sign_request(request, &components)?;
-    println!("HTTP 요청 서명 완료");
+    let signed_request = signer.sign_request(request, Some(body.as_bytes()))?;
+    println!("{:?}", signed_request.headers()["signature-input"]);
 
     Ok(())
 }
@@ -219,8 +215,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Public Key
 
-- **Compressed**: 33 bytes (0x02 or 0x03 prefix + 32 bytes x coordinate)
-- **Uncompressed**: 65 bytes (0x04 prefix + 32 bytes x + 32 bytes y)
+- **Uncompressed SEC1**: 65 bytes (0x04 prefix + 32 bytes x + 32 bytes y).
+  `PublicKey::from_bytes`, `sage_public_key_import`, `WasmPublicKey.fromBytes`는
+  이 형식만 받습니다.
+- **Compressed SEC1**: 33 bytes (0x02 or 0x03 prefix + 32 bytes x coordinate).
+  `to_compressed_bytes()`로 내보낼 수만 있습니다. 압축된 키를 받았다면 먼저 65바이트
+  형식으로 바꿔야 합니다.
 
 ### Private Key
 

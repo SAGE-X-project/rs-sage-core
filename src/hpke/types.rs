@@ -253,7 +253,6 @@ pub struct ServerSigEnvelope {
     pub sig_b64: Option<String>,
 }
 
-#[allow(deprecated)] // legacy handshake envelope
 impl ServerSigEnvelope {
     /// JCS bytes of the envelope without `sigB64` (what is signed).
     pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
@@ -402,6 +401,10 @@ pub struct DIDResolutionResult {
 /// DID Resolver trait for resolving DIDs to DID documents
 ///
 /// This trait provides blockchain-based DID resolution for HPKE handshakes.
+///
+/// A DID document is not enough to verify a signature of an agent: it has no
+/// proof of possession and does not say whether the agent is active. Use
+/// [`RecordResolver`](crate::did::RecordResolver) for that.
 pub trait DIDResolver: Send + Sync {
     /// Resolve a DID to its DID document
     ///

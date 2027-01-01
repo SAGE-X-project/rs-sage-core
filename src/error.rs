@@ -83,4 +83,9 @@ pub enum Error {
     /// Storage operation error
     #[error("Storage error: {0}")]
     StorageError(String),
+
+    /// A refused record or message. The text does not name the reason;
+    /// [`Rejection::reason`](crate::Rejection::reason) does.
+    #[error(transparent)]
+    Rejected(#[from] crate::Rejection),
 }
