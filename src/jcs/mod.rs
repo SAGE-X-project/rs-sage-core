@@ -24,35 +24,51 @@ pub enum Value {
     Object(Vec<(String, Value)>),
 }
 
-/// Canonicalise a JSON document.
+/// The deepest nesting of arrays and objects that [`canonicalize`] reads.
+const MAX_DEPTH: usize = 128;
+
+/// Canonicalise a JSON document. Arrays and objects may be nested 128 deep;
+/// deeper input is refused.
 ///
-/// This historical entry point has no size, member or depth limits and
-/// normalises `-0`. It is not a SAGE 0.10.0 validation entry point; use
+/// This historical entry point has no size or member limits and normalises
+/// `-0`. It is not a SAGE 0.10.0 validation entry point; use
 /// [`crate::guard010::canonicalize`] for 0.10.0 JSON.
 #[deprecated(
     since = "0.4.0",
     note = "use guard010::canonicalize, or guard010::canonical_manifest for manifests"
 )]
 pub fn canonicalize(input: &[u8]) -> Result<Vec<u8>> {
-    canonical(input)
+    canonical_within(input, MAX_DEPTH)
 }
 
-/// The shared implementation behind [`canonicalize`]. SAGE 0.10.0 modules call
-/// it directly so that they do not depend on the historical public entry point.
+/// The shared implementation behind [`canonicalize`], without its depth limit.
+/// SAGE 0.10.0 modules call it directly so that they do not depend on the
+/// historical public entry point.
 pub(crate) fn canonical(input: &[u8]) -> Result<Vec<u8>> {
+    canonical_within(input, usize::MAX)
+}
+
+fn canonical_within(input: &[u8], max_depth: usize) -> Result<Vec<u8>> {
     let text = std::str::from_utf8(input)
         .map_err(|e| Error::ValidationError(format!("jcs: invalid UTF-8: {e}")))?;
-    let value = parse(text)?;
+    let value = parse_within(text, max_depth)?;
     let mut out = String::with_capacity(text.len());
     write_value(&value, &mut out)?;
     Ok(out.into_bytes())
 }
 
-/// Parse a JSON document into a [`Value`].
+/// Parse a JSON document into a [`Value`]. The caller bounds the size and the
+/// nesting of `text`; [`canonicalize`] has a limit of its own.
 pub fn parse(text: &str) -> Result<Value> {
+    parse_within(text, usize::MAX)
+}
+
+fn parse_within(text: &str, max_depth: usize) -> Result<Value> {
     let mut p = Parser {
         s: text.as_bytes(),
         i: 0,
+        depth: 0,
+        max_depth,
     };
     p.ws();
     let v = p.value()?;
@@ -73,6 +89,9 @@ pub fn to_string(value: &Value) -> Result<String> {
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    /// Arrays and objects that are open at `i`.
+    depth: usize,
+    max_depth: usize,
 }
 
 impl Parser<'_> {
@@ -221,12 +240,28 @@ impl Parser<'_> {
         Ok(v)
     }
 
+    /// Steps over the bracket that opens an array or object.
+    fn open(&mut self) -> Result<()> {
+        if self.depth == self.max_depth {
+            return Err(self.err("nesting is too deep"));
+        }
+        self.depth += 1;
+        self.i += 1;
+        Ok(())
+    }
+
+    /// Steps over the bracket that closes it.
+    fn close(&mut self) {
+        self.depth -= 1;
+        self.i += 1;
+    }
+
     fn array(&mut self) -> Result<Value> {
-        self.expect("[")?;
+        self.open()?;
         let mut items = Vec::new();
         self.ws();
         if self.peek() == Some(b']') {
-            self.i += 1;
+            self.close();
             return Ok(Value::Array(items));
         }
         loop {
@@ -236,7 +271,7 @@ impl Parser<'_> {
             match self.peek() {
                 Some(b',') => self.i += 1,
                 Some(b']') => {
-                    self.i += 1;
+                    self.close();
                     return Ok(Value::Array(items));
                 }
                 _ => return Err(self.err("expected , or ]")),
@@ -245,11 +280,11 @@ impl Parser<'_> {
     }
 
     fn object(&mut self) -> Result<Value> {
-        self.expect("{")?;
+        self.open()?;
         let mut members: Vec<(String, Value)> = Vec::new();
         self.ws();
         if self.peek() == Some(b'}') {
-            self.i += 1;
+            self.close();
             return Ok(Value::Object(members));
         }
         loop {
@@ -270,7 +305,7 @@ impl Parser<'_> {
             match self.peek() {
                 Some(b',') => self.i += 1,
                 Some(b'}') => {
-                    self.i += 1;
+                    self.close();
                     return Ok(Value::Object(members));
                 }
                 _ => return Err(self.err("expected , or }")),
@@ -455,6 +490,29 @@ mod tests {
             assert_eq!(number_to_string(lit).unwrap(), want, "{lit}");
         }
         assert!(number_to_string("1e400").is_err());
+    }
+
+    #[test]
+    fn nesting_is_limited_to_128() {
+        let arrays = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let objects = |n: usize| format!("{}1{}", r#"{"a":"#.repeat(n), "}".repeat(n));
+        let mixed = |n: usize| format!("{}1{}", r#"[{"a":"#.repeat(n / 2), "}]".repeat(n / 2));
+        for (deepest, too_deep) in [
+            (arrays(128), arrays(129)),
+            (objects(128), objects(129)),
+            (mixed(128), mixed(130)),
+        ] {
+            assert_eq!(
+                canonicalize(deepest.as_bytes()).unwrap(),
+                deepest.as_bytes()
+            );
+            assert!(canonicalize(too_deep.as_bytes()).is_err());
+        }
+        // Siblings do not add up.
+        let wide = format!("[{}]", vec![arrays(127); 3].join(","));
+        assert_eq!(canonicalize(wide.as_bytes()).unwrap(), wide.as_bytes());
+        // Unclosed input is refused at the limit too.
+        assert!(canonicalize("[".repeat(100_000).as_bytes()).is_err());
     }
 
     #[test]

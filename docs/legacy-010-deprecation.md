@@ -33,7 +33,7 @@ deprecated item; a changed C header signature is a minor bump.
 | Legacy | 0.10.0 replacement | Behavioral difference |
 |---|---|---|
 | `did::parse_did`, `did::validate_did`, `did::parse_chain` | `did::parse_did_010`, `did::parse_did_url_010` | Legacy accepts only `ethereum`/`eth`/`solana`/`sol` and rejects canonical `web` and `eip155` DIDs |
-| `jcs::canonicalize` (lenient entry point) | `guard010::canonicalize` | Legacy normalizes `-0` and has no size, member or depth limits |
+| `jcs::canonicalize` (lenient entry point) | `guard010::canonicalize` | Legacy normalizes `-0`, has no size or member limits and reads 128 levels of nesting |
 | `hpke::combine_secrets` | `hpke::combine_secrets_010` | v1 combiner versus transcript-bound 0.10.0 schedule |
 | `hpke::make_ack_tag`, `verify_ack_tag` | `make_ack_tag_010`, `verify_ack_tag_010` | v1 labels |
 | `hpke::derive_traffic_keys`, v1 label constants, `DefaultInfoBuilder`, `InfoBuilder` | `build_domains_010`; record keys inside `RecordSession010` | v1 labels |
