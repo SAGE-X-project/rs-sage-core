@@ -174,13 +174,15 @@ test('a value that is missing or out of range is an error, not a default', () =>
     [1000, 16],
     [0, 16, 64],
     [-1, 16, 64],
-    [1.5, 16, 64],
+    [NaN, 16, 64],
+    [Infinity, 16, 64],
     [1000, 0, 64],
     [1000, 16, 0],
     [1000, 65, 64],
   ]) {
     refuses(() => new WasmReplayGuard(...args), /./);
   }
+  new WasmReplayGuard(1000.5, 16, 64).free(); // a time has a fraction
   for (const args of [
     ['key-1', 1000, 300, 60],
     [DID],
