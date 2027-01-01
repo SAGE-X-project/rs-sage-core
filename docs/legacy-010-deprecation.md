@@ -85,10 +85,9 @@ to retire the feature.
    - Decided: keep the FFI/WASM surface with `#[allow(deprecated)]`; 0.10.0
      C or JS entry points are added separately when needed.
 3. **P2. Mark class A.** Done: class A items carry
-   `#[deprecated(since = "0.4.0", note = "…")]` naming the replacement, the
-   CHANGELOG lists them under Deprecated, and intended legacy callers carry a
-   scoped `#[allow(deprecated)]` with the reason. The functions of the 0.9.0
-   level were marked at first and no longer are.
+   `#[deprecated(since = "0.4.0", note = "…")]` naming the replacement, and
+   intended legacy callers carry a scoped `#[allow(deprecated)]` with the
+   reason. The functions of the 0.9.0 level are not marked.
 4. **P3. Consumers.** Update sage-inspector harness adapters to route 0.10.0
    cases to 0.10.0 entry points; legacy routes stay labeled legacy.
 5. **Removal** in a later minor release after consumers move.
