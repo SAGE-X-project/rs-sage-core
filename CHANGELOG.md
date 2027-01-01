@@ -43,11 +43,33 @@
   replacement because its general member limit is lower.
 
 ### Changed (behavior)
+- HTTP message signatures, in Rust, C and WebAssembly:
+  - An absent body counts as an empty one. A message that covers the
+    `Content-Digest` of a body that is not empty is refused when the caller
+    gives no body; this includes `HttpVerifier::verify_request`, which takes
+    none. Give the body to `verify_request_with` or `verify_response`.
+  - `created` is required, also with `without_age_check`. Times are compared
+    over the whole range of `i64`.
+  - `X-SAGE-DID` is compared with the DID of `keyid` in responses too, and in
+    canonical form. A value that is not visible ASCII and a repeated field are
+    refused, and so is a repeated `Content-Digest` that is covered.
+- `jcs::canonicalize`, `sage_jcs_canonicalize` and `jcsCanonicalize` read 128
+  levels of nesting and refuse deeper JSON.
+- The C functions refuse a NULL buffer with a length that is not 0, and an
+  `expected_did` that is not valid UTF-8. Signing returns an error when a
+  header it adds is not visible ASCII, in C and in WebAssembly.
+- `VerificationService` checks the message body against a covered
+  `content-digest`. Its time check and `validate_timestamp` cover the whole
+  range of `i64`.
 - `X25519KeyPair::diffie_hellman` returns an error when the shared value is
   all zero, which happens for low-order peer public keys. It previously
   returned the zero value. SAGE 0.10.0 requires rejecting it; the 0.10.0
   handshake derivation already did, and the Go core's `crypto/ecdh` path
   already returns an error for such keys.
+
+### Fixed
+- Signing and verifying HTTP messages works in WebAssembly: the time comes
+  from `Date.now()`. CI runs the package in Node.
 
 ### Dependency compatibility
 - Upgrade direct dependencies to `rand` 0.10, `sha2` 0.11, `hmac` 0.13 and

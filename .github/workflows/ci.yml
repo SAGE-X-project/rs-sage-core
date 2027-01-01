@@ -99,3 +99,6 @@ jobs:
         test -f pkg/sage_crypto_core_bg.wasm
         test -f pkg/sage_crypto_core.js
         grep -q signRequest pkg/sage_crypto_core.d.ts
+
+    - name: Test the package in Node
+      run: node --test tests/wasm/http_signatures.test.mjs

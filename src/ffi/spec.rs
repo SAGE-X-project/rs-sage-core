@@ -38,7 +38,12 @@ unsafe fn input<'a>(p: *const c_uchar, len: size_t) -> &'a [u8] {
     }
 }
 
-/// Canonicalise JSON (RFC 8785).
+/// Whether a buffer has a length but no address.
+fn is_missing(p: *const c_uchar, len: size_t) -> bool {
+    p.is_null() && len != 0
+}
+
+/// Canonicalise JSON (RFC 8785). Nesting deeper than 128 levels is refused.
 ///
 /// # Safety
 /// `input` must point to `input_len` bytes; `out`/`out_len` follow the buffer convention.
@@ -225,7 +230,8 @@ pub unsafe extern "C" fn sage_session_free(session: *mut SageSession) {
     }
 }
 
-/// Encrypt a record (outbound direction for role sessions). `aad` may be NULL.
+/// Encrypt a record (outbound direction for role sessions). `aad` may be NULL
+/// when `aad_len` is 0.
 ///
 /// # Safety
 /// Pointers must be valid; buffer convention for `out`.
@@ -242,6 +248,9 @@ pub unsafe extern "C" fn sage_session_encrypt(
     if session.is_null() {
         return SageErrorCode::InvalidInput.into();
     }
+    if is_missing(plaintext, plaintext_len) || is_missing(aad, aad_len) {
+        return fail_with(SageErrorCode::InvalidInput, "plaintext or aad is NULL");
+    }
     let s = &(*session).inner;
     let result = if s.is_initiator().is_some() {
         s.encrypt_with_aad_outbound(input(plaintext, plaintext_len), input(aad, aad_len))
@@ -254,7 +263,8 @@ pub unsafe extern "C" fn sage_session_encrypt(
     }
 }
 
-/// Decrypt a record (inbound direction for role sessions). `aad` may be NULL.
+/// Decrypt a record (inbound direction for role sessions). `aad` may be NULL
+/// when `aad_len` is 0.
 ///
 /// # Safety
 /// Pointers must be valid; buffer convention for `out`.
@@ -270,6 +280,9 @@ pub unsafe extern "C" fn sage_session_decrypt(
 ) -> SageResult {
     if session.is_null() {
         return SageErrorCode::InvalidInput.into();
+    }
+    if is_missing(record, record_len) || is_missing(aad, aad_len) {
+        return fail_with(SageErrorCode::InvalidInput, "record or aad is NULL");
     }
     let s = &(*session).inner;
     let result = if s.is_initiator().is_some() {
@@ -302,6 +315,69 @@ pub unsafe extern "C" fn sage_session_message_count(session: *const SageSession)
 mod tests {
     use super::*;
     use std::ffi::CString;
+
+    #[test]
+    fn jcs_nesting_is_limited_to_128() {
+        for (depth, expected) in [
+            (128, SageErrorCode::Success),
+            (129, SageErrorCode::InvalidInput),
+            (100_000, SageErrorCode::InvalidInput),
+        ] {
+            let json = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+            let mut out = vec![0u8; json.len()];
+            let mut len = out.len();
+            let result = unsafe {
+                sage_jcs_canonicalize(json.as_ptr(), json.len(), out.as_mut_ptr(), &mut len)
+            };
+            assert_eq!(result, SageResult::from(expected), "depth {depth}");
+        }
+    }
+
+    #[test]
+    fn session_inputs_with_a_length_must_not_be_null() {
+        let id = CString::new("sid").unwrap();
+        let (seed, text, null) = ([7u8; 32], b"text", ptr::null());
+        unsafe {
+            let mut a = ptr::null_mut();
+            let mut b = ptr::null_mut();
+            for (role, session) in [(1, &mut a), (0, &mut b)] {
+                assert_eq!(
+                    sage_session_new(id.as_ptr(), seed.as_ptr(), 32, role, 256, session),
+                    0
+                );
+            }
+            let mut record = [0u8; 64];
+            for (plaintext, aad, aad_len, expected) in [
+                (null, null, 0, SageErrorCode::InvalidInput),
+                (text.as_ptr(), null, 4, SageErrorCode::InvalidInput),
+                (text.as_ptr(), null, 0, SageErrorCode::Success),
+            ] {
+                let mut len = record.len();
+                let out = record.as_mut_ptr();
+                assert_eq!(
+                    sage_session_encrypt(a, plaintext, 4, aad, aad_len, out, &mut len),
+                    SageResult::from(expected)
+                );
+            }
+            // The last call wrote a record without AAD.
+            let record_len = 8 + 12 + 4 + 16;
+            let mut plain = [0u8; 16];
+            for (aad_len, expected) in [
+                (4, SageErrorCode::InvalidInput),
+                (0, SageErrorCode::Success),
+            ] {
+                let mut len = plain.len();
+                let out = plain.as_mut_ptr();
+                let record = record.as_ptr();
+                assert_eq!(
+                    sage_session_decrypt(b, record, record_len, null, aad_len, out, &mut len),
+                    SageResult::from(expected)
+                );
+            }
+            sage_session_free(a);
+            sage_session_free(b);
+        }
+    }
 
     #[test]
     fn jcs_and_did_and_session_roundtrip() {

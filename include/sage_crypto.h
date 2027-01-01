@@ -192,7 +192,7 @@ typedef struct SageHttpRequest {
    */
   size_t headers_count;
   /**
-   * Body bytes (may be NULL)
+   * Body bytes (may be NULL when `body_len` is 0)
    */
   const unsigned char *body;
   /**
@@ -218,7 +218,7 @@ typedef struct SageHttpResponse {
    */
   size_t headers_count;
   /**
-   * Body bytes (may be NULL)
+   * Body bytes (may be NULL when `body_len` is 0)
    */
   const unsigned char *body;
   /**
@@ -687,7 +687,7 @@ SageResult sage_public_key_import(enum SageKeyType key_type,
                                   struct SagePublicKey **out_public_key);
 
 /**
- * Canonicalise JSON (RFC 8785).
+ * Canonicalise JSON (RFC 8785). Nesting deeper than 128 levels is refused.
  *
  * # Safety
  * `input` must point to `input_len` bytes; `out`/`out_len` follow the buffer convention.
@@ -774,7 +774,8 @@ SageResult sage_session_new(const char *session_id,
 void sage_session_free(struct SageSession *session);
 
 /**
- * Encrypt a record (outbound direction for role sessions). `aad` may be NULL.
+ * Encrypt a record (outbound direction for role sessions). `aad` may be NULL
+ * when `aad_len` is 0.
  *
  * # Safety
  * Pointers must be valid; buffer convention for `out`.
@@ -788,7 +789,8 @@ SageResult sage_session_encrypt(const struct SageSession *session,
                                 size_t *out_len);
 
 /**
- * Decrypt a record (inbound direction for role sessions). `aad` may be NULL.
+ * Decrypt a record (inbound direction for role sessions). `aad` may be NULL
+ * when `aad_len` is 0.
  *
  * # Safety
  * Pointers must be valid; buffer convention for `out`.
