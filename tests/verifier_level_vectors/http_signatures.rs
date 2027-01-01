@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A request with its body.
+type Asked = Request<Vec<u8>>;
+
 /// The only clock of a receiver, in Unix seconds.
 struct Hands(AtomicU64);
 
@@ -87,12 +90,7 @@ impl Receiver {
 
     /// No record has a P-256 key (`01-crypto.md` §1), so it is given to the
     /// verifier as the key of the expected signer.
-    pub fn request(
-        &self,
-        request: &Request<()>,
-        body: &[u8],
-        expect: &Expect,
-    ) -> Result<(), Rejection> {
+    pub fn request(&self, request: &Asked, body: &[u8], expect: &Expect) -> Result<(), Rejection> {
         let verified = match &expect.did {
             Some(signer) if self.key.key_type() == KeyType::P256 => {
                 let key = self.key.public_key();
@@ -108,7 +106,7 @@ impl Receiver {
         &self,
         response: &Response<()>,
         body: &[u8],
-        request: &Request<()>,
+        request: &Asked,
         expect: &Expect,
     ) -> Result<(), Rejection> {
         self.verifier
@@ -141,14 +139,14 @@ fn fields(message: &Value) -> Result<Vec<(String, String)>, Unusable> {
         .collect()
 }
 
-fn request(message: &Value, lines: &[(String, String)]) -> Result<Request<()>, Unusable> {
+fn request(message: &Value, lines: &[(String, String)]) -> Result<Asked, Unusable> {
     let start = Request::builder()
         .method(text(message, "method")?)
         .uri(text(message, "url")?);
     lines
         .iter()
         .fold(start, |b, (name, value)| b.header(name, value))
-        .body(())
+        .body(text(message, "body")?.into())
         .map_err(|e| unusable(format!("request: {e}")))
 }
 
@@ -228,7 +226,7 @@ fn header<'a>(headers: &'a http::HeaderMap, name: &str) -> &'a str {
         .unwrap_or_default()
 }
 
-fn sign_request(input: &Value) -> Result<Request<()>, Unusable> {
+fn sign_request(input: &Value) -> Result<Asked, Unusable> {
     HttpSigner::new(key_pair(text(input, "key_label")?)?)
         .with_key_id(text(input, "keyid")?)
         .sign_request_with(

@@ -89,6 +89,12 @@ pub(super) fn response_base(
             "the request that the response answers has no signature",
         ));
     }
+    let has_digest = request.headers.contains_key(CONTENT_DIGEST);
+    if !request.body.is_empty() && !has_digest {
+        return Err(refuse_coverage(
+            "the request has a body but no Content-Digest",
+        ));
+    }
     let covered = signature.components();
     check_covered(covered, |component| match component {
         Status | Header(_) => true,
@@ -105,7 +111,7 @@ pub(super) fn response_base(
         Authority.req(),
         Header(SIGNATURE.into()).req(),
     ];
-    if request.headers.contains_key(CONTENT_DIGEST) {
+    if has_digest {
         required.push(Header(CONTENT_DIGEST.into()).req());
     }
     if !response.body.is_empty() {

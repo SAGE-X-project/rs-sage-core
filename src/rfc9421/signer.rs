@@ -179,8 +179,9 @@ impl HttpSigner {
     }
 
     /// Sign a response bound to the signed request it answers, with the
-    /// reference responder's component set.
-    pub fn sign_response<B, R>(
+    /// reference responder's component set. `request` has the body that was
+    /// received, and a `Content-Digest` when that is not empty.
+    pub fn sign_response<B, R: AsRef<[u8]>>(
         &self,
         response: Response<B>,
         request: &Request<R>,
@@ -193,7 +194,7 @@ impl HttpSigner {
     }
 
     /// Sign a response with explicit components and parameters.
-    pub fn sign_response_with<B, R>(
+    pub fn sign_response_with<B, R: AsRef<[u8]>>(
         &self,
         mut response: Response<B>,
         request: &Request<R>,
@@ -208,7 +209,7 @@ impl HttpSigner {
         let base = response_base(
             &signature,
             &ResponseParts::new(&response, body),
-            &RequestParts::new(request, &[]),
+            &RequestParts::new(request, request.body().as_ref()),
         )
         .map_err(refuse)?;
         self.finish(response.headers_mut(), &input, &signature, &base)?;
@@ -314,14 +315,14 @@ mod tests {
         HttpSigner::new(KeyPair::generate(kind).unwrap()).with_key_id(format!("{DID}#key-1"))
     }
 
-    fn request(lines: &[(&str, &str)]) -> Request<()> {
+    fn request(lines: &[(&str, &str)]) -> Request<&'static [u8]> {
         let start = Request::builder()
             .method("POST")
             .uri("https://agent-b.example/mcp");
         lines
             .iter()
             .fold(start, |b, (name, value)| b.header(*name, *value))
-            .body(())
+            .body(&b"{}"[..])
             .unwrap()
     }
 

@@ -4,12 +4,12 @@
 mod host;
 
 use host::*;
-use http::{HeaderValue, Request};
+use http::HeaderValue;
 use sage_crypto_core::crypto::Signer as _;
 use sage_crypto_core::did::{Did, KeyRef, ResolvedRecord};
 use sage_crypto_core::rfc9421::{
     Expect, HttpSigner, HttpVerifier, MemoryReplayGuard, ReceivedSignature, ReplayError,
-    ReplayGuard, Reservation, SignatureParams, VerifierSettings,
+    ReplayGuard, Reservation, SignatureComponent, SignatureParams, VerifierSettings,
 };
 use sage_crypto_core::{Clock, KeyPair, KeyType, Reason, Result};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -414,7 +414,7 @@ fn a_known_key_replaces_the_registry_and_nothing_else() {
         let (did, other) = (Did::parse(SIGNER).unwrap(), Did::parse(OTHER).unwrap());
         let key = host.key.public_key();
         let expect = Expect::default();
-        let check = |request: &Request<()>, body: &[u8], signer: &Did| {
+        let check = |request: &Asked, body: &[u8], signer: &Did| {
             let verifier = &host.verifier;
             reason(verifier.verify_request_with_known_key(request, body, &expect, signer, key))
                 .err()
@@ -478,10 +478,33 @@ fn a_body_matches_its_digest() {
     }
 }
 
+/// Nothing binds a response to a body that the request had without a digest.
+#[test]
+fn a_response_to_a_request_with_a_body_needs_the_digest_of_the_request() {
+    let host = Host::new(KeyType::Ed25519);
+    let signer = host.signer();
+    let digest = SignatureComponent::Header("content-digest".into()).req();
+    let mut covered = covered_answer();
+    covered.retain(|component| *component != digest);
+    let answer = |asked: &Asked| {
+        let params = params(1);
+        signer.sign_response_with(response(), asked, Some(BODY), &covered, &params)
+    };
+    // It is signed as a request without a body.
+    let mut asked = signer.sign_request(request(), None).unwrap();
+    *asked.body_mut() = b"";
+    let signed = answer(&asked).unwrap();
+    assert!(host.check_answer(&signed, &asked).is_ok());
+    *asked.body_mut() = BODY;
+    let refused = host.check_answer(&signed, &asked);
+    assert_eq!(refused.unwrap_err(), Reason::Coverage);
+    assert!(answer(&asked).is_err());
+}
+
 /// Two faults in one message: the earlier step answers.
 #[test]
 fn the_steps_have_one_order() {
-    type Change<'a> = &'a dyn Fn(&Host, &mut Request<()>);
+    type Change<'a> = &'a dyn Fn(&Host, &mut Asked);
     let steps: [(Reason, Change<'_>); 9] = [
         (Reason::Malformed, &|_, r| {
             set(r.headers_mut(), "signature", "sig1")

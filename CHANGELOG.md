@@ -132,6 +132,9 @@
   verifier accepts and return an error for the rest. Set a `did:sage` DID with
   `with_key_id` before you sign; give `sign_response` the signed request. A
   message that has a signature is not signed again.
+- The functions that sign or verify a response read the body of the request from
+  `http::Request`, so its type is one that gives bytes, such as `Vec<u8>` or
+  `&[u8]`. They refuse a request that has a body but no `Content-Digest`.
 - `X-SAGE-DID` must name the DID of `keyid` in requests and in responses. They
   are compared in canonical form.
 - An agent card has exactly the members of sage-spec 0.9.0-draft.1.1, 07 §1 and

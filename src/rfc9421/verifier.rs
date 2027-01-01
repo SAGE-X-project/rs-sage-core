@@ -233,11 +233,13 @@ impl HttpVerifier {
 
     /// Verify the response to the signed request `request`.
     ///
-    /// `request` is the request as it was sent, with its signature, and `body`
-    /// the whole body of the response as transferred. Do not use a response
-    /// that is refused or not signed. No nonce is reserved: the response
-    /// covers the signature of the request.
-    pub fn verify_response<B, R>(
+    /// `request` is the request as it was sent, with its signature and its body,
+    /// and `body` the whole body of the response as transferred. A request that
+    /// had a body but no `Content-Digest` is refused: nothing binds the
+    /// response to that body. Do not use a response that is refused or not
+    /// signed. No nonce is reserved: the response covers the signature of the
+    /// request.
+    pub fn verify_response<B, R: AsRef<[u8]>>(
         &self,
         response: &Response<B>,
         body: &[u8],
@@ -251,7 +253,7 @@ impl HttpVerifier {
     /// caller knows. As with
     /// [`HttpVerifier::verify_request_with_known_key`], the registry is not
     /// read.
-    pub fn verify_response_with_known_key<B, R>(
+    pub fn verify_response_with_known_key<B, R: AsRef<[u8]>>(
         &self,
         response: &Response<B>,
         body: &[u8],
@@ -289,7 +291,7 @@ impl HttpVerifier {
         Ok(verified)
     }
 
-    fn response<B, R>(
+    fn response<B, R: AsRef<[u8]>>(
         &self,
         response: &Response<B>,
         body: &[u8],
@@ -300,7 +302,8 @@ impl HttpVerifier {
         check_size(body)?;
         let parts = ResponseParts::new(response, body);
         let signature = ReceivedSignature::parse(parts.headers, expect.label.as_deref())?;
-        let base = response_base(&signature, &parts, &RequestParts::new(request, &[]))?;
+        let asked = RequestParts::new(request, request.body().as_ref());
+        let base = response_base(&signature, &parts, &asked)?;
         let key_id = signature.signer(parts.headers)?;
         expect.check(&key_id)?;
         let key = key(key_id.did())?;

@@ -436,9 +436,9 @@ mod tests {
         uri: &str,
         lines: &[(&'static str, &str)],
         body: Body,
-    ) -> Result<Request<()>, SageResult> {
+    ) -> Result<Request<&'static [u8]>, SageResult> {
         let (method, c_uri) = (CString::new("POST").unwrap(), CString::new(uri).unwrap());
-        let mut request = Request::builder().method("POST").uri(uri).body(()).unwrap();
+        let mut request = Request::post(uri).body(BODY).unwrap();
         *request.headers_mut() = headers(lines);
         let given = CHeaders::new(request.headers());
         let view = SageHttpRequest {

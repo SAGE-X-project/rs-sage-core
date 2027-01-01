@@ -19,6 +19,9 @@ pub const OTHER: &str = "did:sage:ethereum:0x22222222222222222222222222222222222
 pub const BODY: &[u8] = b"{\"amount\":1}";
 pub const NOW: i64 = 1_788_264_000;
 
+/// A request with its body.
+pub type Asked = Request<&'static [u8]>;
+
 // ----- a host: its clock, its registry and its verifier -----
 
 /// A clock that the test sets, in milliseconds.
@@ -102,29 +105,29 @@ impl Host {
         change(&mut self.registry.records.lock().unwrap()[0].1);
     }
 
-    pub fn signed(&self, nonce: u32) -> Request<()> {
+    pub fn signed(&self, nonce: u32) -> Asked {
         self.signed_with(&params(nonce))
     }
 
-    pub fn signed_with(&self, params: &SignatureParams) -> Request<()> {
+    pub fn signed_with(&self, params: &SignatureParams) -> Asked {
         self.signer()
             .sign_request_with(request(), Some(BODY), &covered(), params)
             .unwrap()
     }
 
-    pub fn answered(&self, asked: &Request<()>, params: &SignatureParams) -> Response<()> {
+    pub fn answered(&self, asked: &Asked, params: &SignatureParams) -> Response<()> {
         self.signer()
             .sign_response_with(response(), asked, Some(BODY), &covered_answer(), params)
             .unwrap()
     }
 
-    pub fn check(&self, request: &Request<()>) -> std::result::Result<Verified, Reason> {
+    pub fn check(&self, request: &Asked) -> std::result::Result<Verified, Reason> {
         self.check_with(request, BODY, &Expect::default())
     }
 
     pub fn check_with(
         &self,
-        request: &Request<()>,
+        request: &Asked,
         body: &[u8],
         expect: &Expect,
     ) -> std::result::Result<Verified, Reason> {
@@ -134,7 +137,7 @@ impl Host {
     pub fn check_answer(
         &self,
         response: &Response<()>,
-        asked: &Request<()>,
+        asked: &Asked,
     ) -> std::result::Result<Verified, Reason> {
         let expect = Expect::default();
         reason(
@@ -179,12 +182,12 @@ pub fn record(key: &KeyPair) -> ResolvedRecord {
 
 // ----- messages -----
 
-pub fn request() -> Request<()> {
+pub fn request() -> Asked {
     Request::builder()
         .method("POST")
         .uri("https://agent-b.example/mcp")
         .header("content-type", "application/json")
-        .body(())
+        .body(BODY)
         .unwrap()
 }
 
@@ -226,11 +229,7 @@ pub fn set(headers: &mut HeaderMap, name: &'static str, value: &str) {
 }
 
 /// Signs without the checks of [`HttpSigner`].
-pub fn sign_by_hand(
-    key: &KeyPair,
-    mut request: Request<()>,
-    params: &SignatureParams,
-) -> Request<()> {
+pub fn sign_by_hand(key: &KeyPair, mut request: Asked, params: &SignatureParams) -> Asked {
     set(
         request.headers_mut(),
         "content-digest",

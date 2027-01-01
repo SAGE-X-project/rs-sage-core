@@ -185,7 +185,7 @@ fn did_compare(v: &Vector) -> Result<Outcome, Unusable> {
     let message = Request::builder()
         .method("POST")
         .uri("https://agent-b.example/mcp")
-        .body(())
+        .body(Vec::new())
         .map_err(|e| unusable(e.to_string()))?;
     let signed = HttpSigner::new(key.clone())
         .with_key_id(b)

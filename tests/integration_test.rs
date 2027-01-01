@@ -112,7 +112,7 @@ fn test_http_response_signing() {
     let bound_request = http::Request::builder()
         .method("GET")
         .uri("https://example.com/")
-        .body(())
+        .body(b"")
         .unwrap();
     let bound_request = signer.sign_request(bound_request, None).unwrap();
     let signed_response = signer
