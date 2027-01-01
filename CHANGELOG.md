@@ -212,6 +212,7 @@ through C and, in Node, through WebAssembly.
 - `chrono` is no longer a dependency. `jiff` takes its place inside the crate; no
   public type comes from it.
 - `reqwest`, `alloy`, `solana-client`, `solana-sdk`, `rsa` and `aes-gcm` are
-  no longer dependencies.
+  no longer dependencies, and neither are `anyhow`, `async-trait`, `base58`,
+  `wasm-bindgen-futures` and `web-sys`, which no code used.
 - `SECURITY.md` names GitHub's private vulnerability reporting as the way to
   report.
