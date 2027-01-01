@@ -116,9 +116,9 @@ fn test_signature_non_malleability() {
     // Get signature bytes
     let sig_bytes = signature.to_bytes();
 
-    // Flip one bit of r or s (the recovery byte is not part of verification)
+    // Flip one bit of r, s or v
     assert_eq!(sig_bytes.len(), 65);
-    for i in 0..64 {
+    for i in 0..65 {
         let mut modified = sig_bytes.clone();
         modified[i] ^= 1;
 

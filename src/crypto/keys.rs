@@ -2,10 +2,12 @@
 //!
 //! Encodings follow sage-spec `01-crypto.md`: Ed25519 keys are 32 bytes,
 //! secp256k1 and P-256 public keys are 65-byte uncompressed SEC1 points
-//! (33-byte compressed points are accepted on input), secp256k1 signatures
-//! are 65-byte `r || s || v` over Keccak-256 with low-S, and P-256
-//! signatures are 64-byte `r || s` over SHA-256 with low-S.
+//! ([`PublicKey::from_bytes`] lists what is accepted on input), secp256k1
+//! signatures are 65-byte `r || s || v` over Keccak-256 with low-S, and P-256
+//! signatures are 64-byte `r || s` over SHA-256 with low-S. Verifying accepts
+//! these signatures only and never normalises one.
 
+use crate::crypto::{ed25519, p256 as p256_ecdsa, secp256k1};
 use crate::crypto::{Algorithm, Signature, Signer, Verifier};
 use crate::error::{Error, Result};
 use hex;
@@ -121,47 +123,27 @@ impl PublicKey {
         Ok(format!("0x{}", hex::encode(&hash[12..])))
     }
 
-    /// Create PublicKey from bytes. ECDSA keys are accepted as 33-byte
-    /// compressed or 65-byte uncompressed SEC1 points and stored uncompressed.
+    /// Create PublicKey from bytes (sage-spec 01 §1, §2).
+    ///
+    /// - Ed25519: 32 bytes, the canonical encoding of a point that is not of
+    ///   small order.
+    /// - secp256k1: 33-byte compressed SEC1, 64-byte `X || Y` or 65-byte
+    ///   uncompressed SEC1. All three give the same key.
+    /// - P-256: 33-byte compressed or 65-byte uncompressed SEC1.
+    ///
+    /// ECDSA keys must be points on the curve and are stored uncompressed.
     pub fn from_bytes(key_type: KeyType, bytes: &[u8]) -> Result<Self> {
         match key_type {
             KeyType::Ed25519 => {
-                if bytes.len() != 32 {
-                    return Err(Error::InvalidInput(
-                        "Ed25519 public key must be 32 bytes".to_string(),
-                    ));
-                }
-                let mut key_bytes = [0u8; 32];
-                key_bytes.copy_from_slice(bytes);
-                Ok(PublicKey::Ed25519(key_bytes))
+                ed25519::decode_key(bytes).map(|key| PublicKey::Ed25519(key.to_bytes()))
             }
-            KeyType::Secp256k1 => {
-                if bytes.len() != 33 && bytes.len() != 65 {
-                    return Err(Error::InvalidInput(
-                        "Secp256k1 public key must be 33 (compressed) or 65 (uncompressed) bytes"
-                            .to_string(),
-                    ));
-                }
-                let key = k256::PublicKey::from_sec1_bytes(bytes)
-                    .map_err(|_| Error::InvalidInput("Invalid Secp256k1 public key".to_string()))?;
-                Ok(PublicKey::Secp256k1(uncompressed_65(
-                    key.to_sec1_point(false).as_bytes(),
-                )))
-            }
-            KeyType::P256 => {
-                if bytes.len() != 33 && bytes.len() != 65 {
-                    return Err(Error::InvalidInput(
-                        "P-256 public key must be 33 (compressed) or 65 (uncompressed) bytes"
-                            .to_string(),
-                    ));
-                }
-                let key = p256::PublicKey::from_sec1_bytes(bytes)
-                    .map_err(|_| Error::InvalidInput("Invalid P-256 public key".to_string()))?;
-                Ok(PublicKey::P256(uncompressed_65(
-                    key.to_sec1_point(false).as_bytes(),
-                )))
-            }
+            KeyType::Secp256k1 => secp256k1::decode_key(bytes).map(|key| {
+                PublicKey::Secp256k1(uncompressed_65(key.to_sec1_point(false).as_bytes()))
+            }),
+            KeyType::P256 => p256_ecdsa::decode_key(bytes)
+                .map(|key| PublicKey::P256(uncompressed_65(key.to_sec1_point(false).as_bytes()))),
         }
+        .map_err(|reason| Error::InvalidInput(reason.into()))
     }
 }
 
@@ -383,43 +365,23 @@ impl Verifier for KeyPair {
 }
 
 impl Verifier for PublicKey {
+    /// Verify with the one algorithm of the key type (sage-spec 01 §2). Key and
+    /// signature are checked here again, because both can be built without
+    /// their `from_bytes`.
     fn verify(&self, message: &[u8], signature: &Signature) -> Result<()> {
         match (self, signature) {
-            (PublicKey::Ed25519(key_bytes), Signature::Ed25519(sig)) => {
-                use ed25519_dalek::{Verifier, VerifyingKey};
-                let verifying_key = VerifyingKey::from_bytes(key_bytes)
-                    .map_err(|_| Error::Verification("Invalid Ed25519 public key".to_string()))?;
-                verifying_key.verify(message, sig).map_err(|_| {
-                    Error::Verification("Ed25519 signature verification failed".to_string())
-                })
+            (PublicKey::Ed25519(key), Signature::Ed25519(signature)) => {
+                ed25519::verify(key, message, signature)
             }
-            (PublicKey::Secp256k1(key_bytes), Signature::Secp256k1(sig_bytes)) => {
-                use k256::ecdsa::signature::hazmat::PrehashVerifier;
-                let verifying_key = k256::ecdsa::VerifyingKey::from_sec1_bytes(key_bytes)
-                    .map_err(|_| Error::Verification("Invalid Secp256k1 public key".to_string()))?;
-                let sig = k256::ecdsa::Signature::from_slice(&sig_bytes[..64])
-                    .map_err(|_| Error::Verification("Invalid Secp256k1 signature".to_string()))?;
-                // (r, s) and (r, N - s) are both valid; verify the low-S form.
-                let sig = sig.normalize_s();
-                verifying_key
-                    .verify_prehash(&keccak256(message), &sig)
-                    .map_err(|_| {
-                        Error::Verification("Secp256k1 signature verification failed".to_string())
-                    })
+            (PublicKey::Secp256k1(key), Signature::Secp256k1(signature)) => {
+                secp256k1::verify_digest(key, &keccak256(message), signature)
             }
-            (PublicKey::P256(key_bytes), Signature::P256(sig_bytes)) => {
-                use p256::ecdsa::signature::Verifier;
-                let verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(key_bytes)
-                    .map_err(|_| Error::Verification("Invalid P-256 public key".to_string()))?;
-                let sig = p256::ecdsa::Signature::from_slice(sig_bytes)
-                    .map_err(|_| Error::Verification("Invalid P-256 signature".to_string()))?;
-                let sig = sig.normalize_s();
-                verifying_key.verify(message, &sig).map_err(|_| {
-                    Error::Verification("P-256 signature verification failed".to_string())
-                })
+            (PublicKey::P256(key), Signature::P256(signature)) => {
+                p256_ecdsa::verify(key, message, signature)
             }
-            _ => Err(Error::InvalidKeyType("Key type mismatch".to_string())),
+            _ => return Err(Error::InvalidKeyType("Key type mismatch".to_string())),
         }
+        .map_err(|reason| Error::Verification(reason.into()))
     }
 }
 
@@ -584,6 +546,121 @@ mod tests {
     fn test_public_key_from_bytes_invalid_length_p256() {
         let result = PublicKey::from_bytes(KeyType::P256, &[0u8; 32]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn ed25519_keys_of_small_order_are_refused() {
+        let (mut identity, mut signature) = ([0; 32], [0; 64]);
+        identity[0] = 1;
+        for point in curve25519_dalek::constants::EIGHT_TORSION {
+            let bytes = point.compress().to_bytes();
+            assert!(PublicKey::from_bytes(KeyType::Ed25519, &bytes).is_err());
+
+            // `verify` refuses the key as well, whatever the signature is.
+            signature[..32].copy_from_slice(&identity);
+            let signature = Signature::Ed25519(ed25519_dalek::Signature::from_bytes(&signature));
+            for message in 0..64u8 {
+                assert!(PublicKey::Ed25519(bytes)
+                    .verify(&[message], &signature)
+                    .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn ed25519_keys_have_one_encoding() {
+        // p + k for 0 <= k < 19 still fits in 255 bits
+        let mut decodable = 0;
+        for k in 0..19u8 {
+            for sign in [0x7f, 0xff] {
+                let mut bytes = [0xff; 32];
+                (bytes[0], bytes[31]) = (0xed + k, sign);
+                let lenient = ed25519_dalek::VerifyingKey::from_bytes(&bytes);
+                decodable += usize::from(lenient.is_ok_and(|key| !key.is_weak()));
+                assert!(PublicKey::from_bytes(KeyType::Ed25519, &bytes).is_err());
+            }
+        }
+        assert!(decodable > 0);
+    }
+
+    #[test]
+    fn secp256k1_keys_decode_from_three_encodings() {
+        let key = KeyPair::from_private_key_bytes(KeyType::Secp256k1, &[7; 32]).unwrap();
+        let full = key.public_key_bytes();
+        let compressed = key.public_key().to_compressed_bytes();
+        for bytes in [&compressed[..], &full[1..], &full] {
+            let parsed = PublicKey::from_bytes(KeyType::Secp256k1, bytes).unwrap();
+            assert_eq!(parsed.to_bytes(), full);
+        }
+
+        let x = &full[1..33];
+        for (name, bytes) in [
+            ("point at infinity", vec![0]),
+            ("x only", x.to_vec()),
+            ("compact", [&[5], x].concat()),
+            ("hybrid", [&[6 | (full[64] & 1)], &full[1..]].concat()),
+            ("66 bytes", [&full[..], &[0]].concat()),
+        ] {
+            assert!(
+                PublicKey::from_bytes(KeyType::Secp256k1, &bytes).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn p256_keys_are_sec1_points() {
+        let key = KeyPair::from_private_key_bytes(KeyType::P256, &[7; 32]).unwrap();
+        let full = key.public_key_bytes();
+        let compressed = key.public_key().to_compressed_bytes();
+        for bytes in [&compressed, &full] {
+            let parsed = PublicKey::from_bytes(KeyType::P256, bytes).unwrap();
+            assert_eq!(parsed.to_bytes(), full);
+        }
+        let x = &full[1..33];
+        for (name, bytes) in [
+            ("point at infinity", vec![0]),
+            ("compact", [&[5], x].concat()),
+            ("hybrid", [&[6 | (full[64] & 1)], &full[1..]].concat()),
+            ("64 bytes", full[1..].to_vec()),
+        ] {
+            assert!(
+                PublicKey::from_bytes(KeyType::P256, &bytes).is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_checks_the_parts_of_a_signature_made_without_the_parser() {
+        let message = b"message";
+        let key = KeyPair::from_private_key_bytes(KeyType::Secp256k1, &[7; 32]).unwrap();
+        let Signature::Secp256k1(signature) = key.sign(message).unwrap() else {
+            unreachable!()
+        };
+        let changed = |change: &dyn Fn(&mut [u8; 65])| {
+            let mut bytes = signature;
+            change(&mut bytes);
+            key.verify(message, &Signature::Secp256k1(bytes)).is_ok()
+        };
+        let high = -*k256::ecdsa::Signature::from_slice(&signature[..64])
+            .unwrap()
+            .s();
+        assert!(changed(&|_| {}));
+        assert!(!changed(&|b| b[64] ^= 1));
+        assert!(!changed(&|b| b[64] += 27));
+        assert!(!changed(&|b| {
+            b[32..64].copy_from_slice(&high.to_bytes());
+            b[64] ^= 1;
+        }));
+
+        let key = KeyPair::from_private_key_bytes(KeyType::P256, &[7; 32]).unwrap();
+        let Signature::P256(mut signature) = key.sign(message).unwrap() else {
+            unreachable!()
+        };
+        let high = -*p256::ecdsa::Signature::from_slice(&signature).unwrap().s();
+        signature[32..].copy_from_slice(&high.to_bytes());
+        assert!(key.verify(message, &Signature::P256(signature)).is_err());
     }
 
     // ===== PrivateKey Tests =====
@@ -879,13 +956,12 @@ mod tests {
         let keypair = KeyPair::generate(KeyType::Ed25519).unwrap();
         let signature = keypair.sign(message).unwrap();
 
-        // Create public key with potentially invalid bytes (may still work as Ed25519 is forgiving)
         let pub_key = PublicKey::Ed25519(invalid_bytes);
 
-        // Verification should fail or succeed based on whether the bytes are actually valid
-        let result = pub_key.verify(message, &signature);
-        // We just check it doesn't panic
-        let _ = result;
+        assert!(matches!(
+            pub_key.verify(message, &signature),
+            Err(Error::Verification(_))
+        ));
     }
 
     #[test]

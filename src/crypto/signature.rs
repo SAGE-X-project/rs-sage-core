@@ -2,10 +2,10 @@
 //!
 //! Wire encodings (sage-spec `01-crypto.md`): Ed25519 64-byte `R || S`,
 //! secp256k1 65-byte `r || s || v` (Keccak-256 digest, low-S), P-256 64-byte
-//! `r || s` (SHA-256 digest, low-S). Parsing also accepts 64-byte secp256k1
-//! and ASN.1 DER for both ECDSA curves.
+//! `r || s` (SHA-256 digest, low-S). [`Signature::from_bytes`] accepts these
+//! and no other.
 
-use crate::crypto::KeyType;
+use crate::crypto::{ed25519, p256, secp256k1, KeyType};
 use crate::error::{Error, Result};
 use base64::{engine::general_purpose, Engine as _};
 
@@ -53,55 +53,27 @@ impl Signature {
         }
     }
 
-    /// Parse a signature for the given key type: Ed25519 64 bytes; secp256k1
-    /// 64 or 65 bytes or DER (a missing recovery id is stored as 0); P-256
-    /// 64 bytes or DER.
+    /// Parse a signature for the given key type. Each type has one encoding
+    /// (sage-spec 01 §2), and no value is normalised:
+    ///
+    /// - Ed25519: 64 bytes `R || S`, `R` canonical and `S < L`;
+    /// - secp256k1: 65 bytes `r || s || v`, `1 <= r, s < n`, `s <= n/2` and `v`
+    ///   0 or 1;
+    /// - P-256: 64 bytes `r || s`, `1 <= r, s < n` and `s <= n/2`.
     pub fn from_bytes(key_type: KeyType, bytes: &[u8]) -> Result<Self> {
         match key_type {
-            KeyType::Ed25519 => {
-                let arr: [u8; 64] = bytes.try_into().map_err(|_| {
-                    Error::InvalidInput("Ed25519 signature must be 64 bytes".into())
-                })?;
-                Ok(Signature::Ed25519(ed25519_dalek::Signature::from_bytes(
-                    &arr,
-                )))
-            }
-            KeyType::Secp256k1 => {
+            KeyType::Ed25519 => ed25519::decode_signature(bytes).map(Signature::Ed25519),
+            KeyType::Secp256k1 => secp256k1::decode_signature(bytes).map(|(rs, v)| {
                 let mut out = [0u8; 65];
-                match bytes.len() {
-                    65 => out.copy_from_slice(bytes),
-                    64 => out[..64].copy_from_slice(bytes),
-                    _ => {
-                        let sig = k256::ecdsa::Signature::from_der(bytes).map_err(|_| {
-                            Error::InvalidInput(
-                                "Secp256k1 signature must be 64 or 65 bytes or DER".into(),
-                            )
-                        })?;
-                        out[..64].copy_from_slice(&sig.to_bytes());
-                    }
-                }
-                k256::ecdsa::Signature::from_slice(&out[..64])
-                    .map_err(|_| Error::InvalidInput("Invalid Secp256k1 signature".into()))?;
-                if out[64] > 3 {
-                    return Err(Error::InvalidInput("Invalid recovery id".into()));
-                }
-                Ok(Signature::Secp256k1(out))
-            }
+                out[..64].copy_from_slice(&rs.to_bytes());
+                out[64] = v.to_byte();
+                Signature::Secp256k1(out)
+            }),
             KeyType::P256 => {
-                let mut out = [0u8; 64];
-                if bytes.len() == 64 {
-                    out.copy_from_slice(bytes);
-                } else {
-                    let sig = p256::ecdsa::Signature::from_der(bytes).map_err(|_| {
-                        Error::InvalidInput("P-256 signature must be 64 bytes or DER".into())
-                    })?;
-                    out.copy_from_slice(&sig.to_bytes());
-                }
-                p256::ecdsa::Signature::from_slice(&out)
-                    .map_err(|_| Error::InvalidInput("Invalid P-256 signature".into()))?;
-                Ok(Signature::P256(out))
+                p256::decode_signature(bytes).map(|rs| Signature::P256(rs.to_bytes().into()))
             }
         }
+        .map_err(|reason| Error::InvalidInput(reason.into()))
     }
 }
 
@@ -164,6 +136,135 @@ mod tests {
         // Verify it's valid base64
         let decoded = general_purpose::STANDARD.decode(&base64).unwrap();
         assert_eq!(decoded, signature.to_bytes());
+    }
+
+    /// The group order minus `s`, for a 32-byte big-endian `s`.
+    fn negate(order: &str, s: &[u8]) -> Vec<u8> {
+        let order = hex::decode(order).unwrap();
+        let mut borrow = 0i16;
+        let mut out: Vec<u8> = (0..32)
+            .rev()
+            .map(|i| {
+                let digit = i16::from(order[i]) - i16::from(s[i]) - borrow;
+                borrow = i16::from(digit < 0);
+                digit.rem_euclid(256) as u8
+            })
+            .collect();
+        out.reverse();
+        out
+    }
+
+    const SECP256K1_ORDER: &str =
+        "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141";
+    const P256_ORDER: &str = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+
+    fn refused(key_type: KeyType, name: &str, bytes: &[u8]) {
+        let parsed = Signature::from_bytes(key_type, bytes);
+        assert!(
+            matches!(parsed, Err(Error::InvalidInput(_))),
+            "{key_type:?} {name}: {parsed:?}"
+        );
+    }
+
+    #[test]
+    fn from_bytes_accepts_one_secp256k1_encoding() {
+        let key = KeyPair::from_private_key_bytes(KeyType::Secp256k1, &[7; 32]).unwrap();
+        let bytes = key.sign(b"message").unwrap().to_bytes();
+        let parsed = Signature::from_bytes(KeyType::Secp256k1, &bytes).unwrap();
+        assert_eq!(parsed.to_bytes(), bytes);
+
+        let (r, s, v) = (&bytes[..32], &bytes[32..64], bytes[64]);
+        let order = hex::decode(SECP256K1_ORDER).unwrap();
+        let high = negate(SECP256K1_ORDER, s);
+        let der = ::k256::ecdsa::Signature::from_slice(&bytes[..64])
+            .unwrap()
+            .to_der();
+        for (name, bytes) in [
+            ("empty", vec![]),
+            ("64 bytes", bytes[..64].to_vec()),
+            ("66 bytes", [&bytes[..], &[0]].concat()),
+            ("DER", der.as_bytes().to_vec()),
+            ("high s", [r, &high, &[v ^ 1]].concat()),
+            ("v = 2", [r, s, &[2]].concat()),
+            ("v = 3", [r, s, &[3]].concat()),
+            ("v = 27", [r, s, &[v + 27]].concat()),
+            ("r = 0", [&[0; 32][..], s, &[v]].concat()),
+            ("s = 0", [r, &[0; 32], &[v]].concat()),
+            ("r = n", [&order[..], s, &[v]].concat()),
+            ("s = n", [r, &order, &[v]].concat()),
+        ] {
+            refused(KeyType::Secp256k1, name, &bytes);
+        }
+    }
+
+    #[test]
+    fn from_bytes_accepts_one_p256_encoding() {
+        let key = KeyPair::from_private_key_bytes(KeyType::P256, &[7; 32]).unwrap();
+        let bytes = key.sign(b"message").unwrap().to_bytes();
+        let parsed = Signature::from_bytes(KeyType::P256, &bytes).unwrap();
+        assert_eq!(parsed.to_bytes(), bytes);
+
+        let (r, s) = bytes.split_at(32);
+        let order = hex::decode(P256_ORDER).unwrap();
+        let der = ::p256::ecdsa::Signature::from_slice(&bytes)
+            .unwrap()
+            .to_der();
+        for (name, bytes) in [
+            ("empty", vec![]),
+            ("63 bytes", bytes[..63].to_vec()),
+            ("65 bytes", [&bytes[..], &[0]].concat()),
+            ("DER", der.as_bytes().to_vec()),
+            ("high s", [r, &negate(P256_ORDER, s)].concat()),
+            ("r = 0", [&[0; 32], s].concat()),
+            ("s = 0", [r, &[0; 32]].concat()),
+            ("r = n", [&order, s].concat()),
+            ("s = n", [r, &order].concat()),
+        ] {
+            refused(KeyType::P256, name, &bytes);
+        }
+    }
+
+    #[test]
+    fn from_bytes_accepts_one_ed25519_encoding() {
+        let key = KeyPair::from_private_key_bytes(KeyType::Ed25519, &[7; 32]).unwrap();
+        let bytes = key.sign(b"message").unwrap().to_bytes();
+        let parsed = Signature::from_bytes(KeyType::Ed25519, &bytes).unwrap();
+        assert_eq!(parsed.to_bytes(), bytes);
+
+        let (r, s) = bytes.split_at(32);
+        // L = 2^252 + 27742317777372353535851937790883648493, little-endian
+        let order = hex::decode("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010")
+            .unwrap();
+        let mut carry = 0u16;
+        let unreduced: Vec<u8> = s
+            .iter()
+            .zip(&order)
+            .map(|(a, b)| {
+                let sum = u16::from(*a) + u16::from(*b) + carry;
+                carry = sum >> 8;
+                sum as u8
+            })
+            .collect();
+        // y = 1 written as p + 1, and y = 1 with the sign of x = 0 set
+        let mut y_above_p = [0xff; 32];
+        (y_above_p[0], y_above_p[31]) = (0xee, 0x7f);
+        let mut negative_zero = [0; 32];
+        (negative_zero[0], negative_zero[31]) = (1, 0x80);
+        // y = 2 is not on the curve
+        let mut off_curve = [0; 32];
+        off_curve[0] = 2;
+        for (name, bytes) in [
+            ("empty", vec![]),
+            ("63 bytes", bytes[..63].to_vec()),
+            ("65 bytes", [&bytes[..], &[0]].concat()),
+            ("S + L", [r, &unreduced].concat()),
+            ("S = L", [r, &order].concat()),
+            ("R with y >= p", [&y_above_p, s].concat()),
+            ("R with x = -0", [&negative_zero, s].concat()),
+            ("R off the curve", [&off_curve, s].concat()),
+        ] {
+            refused(KeyType::Ed25519, name, &bytes);
+        }
     }
 
     #[test]

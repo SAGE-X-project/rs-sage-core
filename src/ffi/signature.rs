@@ -109,7 +109,7 @@ pub unsafe extern "C" fn sage_signature_free(signature: *mut SageSignature) {
 /// # Safety
 /// The caller must ensure that:
 /// - `signature` is a valid pointer
-/// - `out_bytes` is a valid pointer with sufficient space (up to 72 bytes for DER-encoded signatures)
+/// - `out_bytes` is a valid pointer with sufficient space (up to 65 bytes)
 /// - `out_len` is a valid pointer
 #[no_mangle]
 pub unsafe extern "C" fn sage_signature_export(
@@ -150,7 +150,7 @@ pub unsafe extern "C" fn sage_public_key_free(public_key: *mut SagePublicKey) {
 /// # Safety
 /// The caller must ensure that:
 /// - `public_key` is a valid pointer
-/// - `out_bytes` is a valid pointer with sufficient space (32-33 bytes)
+/// - `out_bytes` is a valid pointer with sufficient space (up to 65 bytes)
 /// - `out_len` is a valid pointer
 #[no_mangle]
 pub unsafe extern "C" fn sage_public_key_export(
@@ -175,7 +175,9 @@ pub unsafe extern "C" fn sage_public_key_export(
     SageErrorCode::Success.into()
 }
 
-/// Import a public key from bytes
+/// Import a public key from bytes: 32 bytes for Ed25519, the canonical encoding
+/// of a point that is not of small order; 33, 64 (`X || Y`) or 65 bytes for
+/// secp256k1; 33 or 65 bytes for P-256
 ///
 /// # Safety
 /// The caller must ensure that:

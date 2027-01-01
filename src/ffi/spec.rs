@@ -100,7 +100,8 @@ pub unsafe extern "C" fn sage_key_pop_generate(
     }
 }
 
-/// Verify a key proof of possession.
+/// Verify a key proof of possession: 64 bytes for Ed25519, 65 bytes
+/// `r || s || v` for secp256k1. `key_data` is the key exactly as stored.
 ///
 /// # Safety
 /// `key_data` and `proof` must point to their lengths; `did` NUL-terminated.

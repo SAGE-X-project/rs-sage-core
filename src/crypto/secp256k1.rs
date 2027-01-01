@@ -1,7 +1,7 @@
 //! Secp256k1 (ECDSA) signature implementation
 
 use crate::error::{Error, Result};
-use k256::ecdsa::{Signature as EcdsaSignature, SigningKey, VerifyingKey};
+use k256::ecdsa::{RecoveryId, Signature as EcdsaSignature, SigningKey, VerifyingKey};
 use k256::elliptic_curve::Generate;
 
 /// Generate a new Secp256k1 signing key
@@ -20,28 +20,60 @@ pub fn signing_key_from_bytes(bytes: &[u8]) -> Result<SigningKey> {
         .map_err(|e| Error::InvalidKeyFormat(format!("Invalid Secp256k1 private key: {e}")))
 }
 
-/// Create verifying key from SEC1 bytes
+/// Create verifying key from 33-byte compressed SEC1, 64-byte `X || Y` or
+/// 65-byte uncompressed SEC1 (sage-spec 01 §1)
 pub fn verifying_key_from_bytes(bytes: &[u8]) -> Result<VerifyingKey> {
-    VerifyingKey::from_sec1_bytes(bytes)
-        .map_err(|e| Error::InvalidKeyFormat(format!("Invalid Secp256k1 public key: {e}")))
+    decode_key(bytes).map_err(|reason| Error::InvalidKeyFormat(reason.into()))
 }
 
-/// Create signature from DER bytes
-pub fn signature_from_der(bytes: &[u8]) -> Result<EcdsaSignature> {
-    EcdsaSignature::from_der(bytes)
-        .map_err(|e| Error::InvalidKeyFormat(format!("Invalid ECDSA signature: {e}")))
-}
-
-/// Create a signature from `r || s` (64 bytes), `r || s || v` (65 bytes) or
-/// ASN.1 DER, normalised to low-S.
+/// Create a signature from `r || s || v` (65 bytes) with low-S and `v` 0 or 1,
+/// the only encoding of sage-spec 01 §2. The result holds `r` and `s`.
 pub fn signature_from_bytes(bytes: &[u8]) -> Result<EcdsaSignature> {
-    let sig = match bytes.len() {
-        64 | 65 => EcdsaSignature::from_slice(&bytes[..64])
-            .map_err(|e| Error::InvalidKeyFormat(format!("Invalid ECDSA signature: {e}")))?,
-        _ => EcdsaSignature::from_der(bytes)
-            .map_err(|e| Error::InvalidKeyFormat(format!("Invalid ECDSA signature: {e}")))?,
+    decode_signature(bytes)
+        .map(|(signature, _)| signature)
+        .map_err(|reason| Error::InvalidKeyFormat(reason.into()))
+}
+
+pub(crate) fn decode_key(bytes: &[u8]) -> std::result::Result<VerifyingKey, &'static str> {
+    let invalid = |_| "Secp256k1 public key is not a point on the curve";
+    match (bytes.len(), bytes.first()) {
+        (33, Some(2 | 3)) | (65, Some(4)) => VerifyingKey::from_sec1_bytes(bytes).map_err(invalid),
+        (64, _) => VerifyingKey::from_sec1_bytes(&[&[4], bytes].concat()).map_err(invalid),
+        _ => Err("Secp256k1 public key must be 33-byte compressed SEC1, 64-byte X || Y or 65-byte uncompressed SEC1"),
+    }
+}
+
+pub(crate) fn decode_signature(
+    bytes: &[u8],
+) -> std::result::Result<(EcdsaSignature, RecoveryId), &'static str> {
+    let bytes: &[u8; 65] = bytes
+        .try_into()
+        .map_err(|_| "Secp256k1 signature must be 65 bytes")?;
+    let signature = EcdsaSignature::from_slice(&bytes[..64])
+        .map_err(|_| "Secp256k1 signature r or s is out of range")?;
+    if signature.normalize_s() != signature {
+        return Err("Secp256k1 signature s is not low");
+    }
+    let recovery_id = match bytes[64] {
+        0 => RecoveryId::new(false, false),
+        1 => RecoveryId::new(true, false),
+        _ => return Err("Secp256k1 recovery id must be 0 or 1"),
     };
-    Ok(sig.normalize_s())
+    Ok((signature, recovery_id))
+}
+
+/// Checks `r || s || v` over a 32-byte digest: the key recovered with `v` must
+/// be `key` (uncompressed SEC1). That is the ECDSA equation, and `v` with it.
+pub(crate) fn verify_digest(
+    key: &[u8; 65],
+    digest: &[u8; 32],
+    signature: &[u8; 65],
+) -> std::result::Result<(), &'static str> {
+    let (signature, recovery_id) = decode_signature(signature)?;
+    match VerifyingKey::recover_from_prehash(digest, &signature, recovery_id) {
+        Ok(recovered) if recovered.to_sec1_point(false).as_bytes() == key => Ok(()),
+        _ => Err("Secp256k1 signature verification failed"),
+    }
 }
 
 #[cfg(test)]
@@ -70,22 +102,6 @@ mod tests {
     }
 
     #[test]
-    fn test_signature_roundtrip() {
-        let signing_key = generate_signing_key();
-        let message = b"Test message";
-
-        let signature: EcdsaSignature = signing_key.sign(message);
-        let der_bytes = signature.to_der();
-
-        let restored_sig = signature_from_der(der_bytes.as_bytes()).unwrap();
-        // Compare the actual bytes since DER signatures don't implement PartialEq
-        assert_eq!(
-            signature.to_der().as_bytes(),
-            restored_sig.to_der().as_bytes()
-        );
-    }
-
-    #[test]
     fn test_verifying_key_from_bytes() {
         let signing_key = generate_signing_key();
         let verifying_key = signing_key.verifying_key();
@@ -96,36 +112,14 @@ mod tests {
     }
 
     #[test]
-    fn test_signature_from_bytes_der() {
+    fn test_signature_roundtrip() {
         let signing_key = generate_signing_key();
-        let message = b"Test message";
-        let signature: EcdsaSignature = signing_key.sign(message);
-        let der_bytes = signature.to_der();
+        let (signature, recovery_id) = signing_key.sign_prehash_recoverable(&[7; 32]);
+        let mut bytes = signature.to_bytes().to_vec();
+        assert!(signature_from_bytes(&bytes).is_err());
+        bytes.push(recovery_id.to_byte());
 
-        let restored_sig = signature_from_bytes(der_bytes.as_bytes()).unwrap();
-        assert_eq!(
-            signature.to_der().as_bytes(),
-            restored_sig.to_der().as_bytes()
-        );
-    }
-
-    #[test]
-    fn test_signature_from_bytes_fixed() {
-        let signing_key = generate_signing_key();
-        let message = b"Test message";
-        let signature: EcdsaSignature = signing_key.sign(message);
-
-        // Get r and s components
-        let (r, s) = signature.split_bytes();
-        let mut fixed_bytes = [0u8; 64];
-        fixed_bytes[..32].copy_from_slice(&r);
-        fixed_bytes[32..].copy_from_slice(&s);
-
-        let restored_sig = signature_from_bytes(&fixed_bytes).unwrap();
-        assert_eq!(
-            signature.to_der().as_bytes(),
-            restored_sig.to_der().as_bytes()
-        );
+        assert_eq!(signature_from_bytes(&bytes).unwrap(), signature);
     }
 
     #[test]
@@ -144,16 +138,9 @@ mod tests {
 
     #[test]
     fn test_invalid_signature() {
-        let invalid_bytes = [0u8; 10]; // Invalid signature
-        let result = signature_from_der(&invalid_bytes);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_invalid_signature_from_bytes() {
-        let invalid_bytes = [0u8; 50]; // Wrong length (not 64)
-        let result = signature_from_bytes(&invalid_bytes);
-        assert!(result.is_err());
+        for length in [0, 10, 50, 64, 65, 66] {
+            assert!(signature_from_bytes(&vec![0u8; length]).is_err());
+        }
     }
 
     #[test]

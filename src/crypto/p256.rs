@@ -91,8 +91,7 @@ impl P256KeyPair {
     /// # Arguments
     /// * `bytes` - 33-byte (compressed) or 65-byte (uncompressed) public key
     pub fn from_public_key_bytes(bytes: &[u8]) -> Result<VerifyingKey> {
-        VerifyingKey::from_sec1_bytes(bytes)
-            .map_err(|e| Error::CryptoError(format!("Invalid P-256 public key: {e}")))
+        decode_key(bytes).map_err(|reason| Error::CryptoError(reason.into()))
     }
 
     /// Sign a message with this key pair
@@ -123,23 +122,17 @@ impl P256KeyPair {
     ///
     /// # Arguments
     /// * `message` - Original message
-    /// * `signature` - 64-byte signature to verify
+    /// * `signature` - 64-byte signature to verify, with `s` in the lower half
+    ///   of the group order
     ///
     /// # Returns
     /// `Ok(())` if signature is valid, `Err` otherwise
     pub fn verify(&self, message: &[u8], signature: &[u8]) -> Result<()> {
-        if signature.len() != 64 {
-            return Err(Error::InvalidInput(
-                "P-256 signature must be 64 bytes".into(),
-            ));
-        }
-
-        let sig = P256Signature::try_from(signature)
-            .map_err(|e| Error::InvalidInput(format!("Invalid signature format: {e}")))?;
-        let sig = sig.normalize_s();
+        let signature =
+            decode_signature(signature).map_err(|reason| Error::InvalidInput(reason.into()))?;
 
         self.verifying_key
-            .verify(message, &sig)
+            .verify(message, &signature)
             .map_err(|_| Error::Verification("Signature verification failed".into()))
     }
 
@@ -201,6 +194,38 @@ impl P256KeyPair {
         let result = hasher.finalize();
         hex::encode(&result[..8])
     }
+}
+
+pub(crate) fn decode_key(bytes: &[u8]) -> std::result::Result<VerifyingKey, &'static str> {
+    match (bytes.len(), bytes.first()) {
+        (33, Some(2 | 3)) | (65, Some(4)) => VerifyingKey::from_sec1_bytes(bytes)
+            .map_err(|_| "P-256 public key is not a point on the curve"),
+        _ => Err("P-256 public key must be 33-byte compressed or 65-byte uncompressed SEC1"),
+    }
+}
+
+/// Reads `r || s`, the only encoding of sage-spec 01 §2.
+pub(crate) fn decode_signature(bytes: &[u8]) -> std::result::Result<P256Signature, &'static str> {
+    if bytes.len() != 64 {
+        return Err("P-256 signature must be 64 bytes");
+    }
+    let signature =
+        P256Signature::from_slice(bytes).map_err(|_| "P-256 signature r or s is out of range")?;
+    if signature.normalize_s() != signature {
+        return Err("P-256 signature s is not low");
+    }
+    Ok(signature)
+}
+
+/// Checks `r || s` over SHA-256 of the message; `key` is uncompressed SEC1.
+pub(crate) fn verify(
+    key: &[u8; 65],
+    message: &[u8],
+    signature: &[u8; 64],
+) -> std::result::Result<(), &'static str> {
+    decode_key(key)?
+        .verify(message, &decode_signature(signature)?)
+        .map_err(|_| "P-256 signature verification failed")
 }
 
 impl std::fmt::Debug for P256KeyPair {

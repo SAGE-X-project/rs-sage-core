@@ -43,6 +43,21 @@
   replacement because its general member limit is lower.
 
 ### Changed (behavior)
+- Signatures have one encoding per algorithm, in Rust, C and WebAssembly
+  (sage-spec 0.9.0-draft.1.1, 01 §2). `Signature::from_bytes` and every
+  verifying function accept these forms, and no value is normalised:
+  - Ed25519: 64 bytes `R || S`, `R` canonical and `S` reduced;
+  - secp256k1: 65 bytes `r || s || v` with low `s` and `v` 0 or 1. The key
+    recovered with `v` must be the key that verifies;
+  - P-256: 64 bytes `r || s` with low `s`.
+
+  Convert other forms before you call this crate: DER to `r || s`, a high `s`
+  to `n - s` (which flips `v`), `v` 27 or 28 to 0 or 1. A 64-byte secp256k1
+  signature needs its `v`. The same holds for proofs of possession.
+- `PublicKey::from_bytes`, `sage_public_key_import` and
+  `WasmPublicKey.fromBytes` refuse Ed25519 keys that are of small order or not
+  canonically encoded. secp256k1 keys may also be 64 bytes `X || Y`. SEC1
+  encodings other than compressed and uncompressed are refused.
 - HTTP message signatures, in Rust, C and WebAssembly:
   - An absent body counts as an empty one. A message that covers the
     `Content-Digest` of a body that is not empty is refused when the caller
@@ -86,8 +101,7 @@
 
 ### Changed (sage-spec alignment, crypto)
 - secp256k1 signatures follow the Ethereum convention of sage-spec 01-crypto:
-  Keccak-256 digest, RFC 6979, low-S, 65-byte `r || s || v` on the wire
-  (64-byte `r || s` and DER accepted on input, high-S normalised on verify).
+  Keccak-256 digest, RFC 6979, low-S, 65-byte `r || s || v` on the wire.
 - secp256k1 and P-256 public keys are stored and exported as 65-byte
   uncompressed SEC1 points (33-byte compressed accepted on input); key ids
   are computed over that encoding. `PublicKey::to_compressed_bytes` and
@@ -170,6 +184,7 @@
   `VerificationOptions` and `VerificationResult`, which SAGE 0.9.0-draft.1.1
   does not define. Sign and verify HTTP messages with `rfc9421::HttpSigner` and
   `rfc9421::HttpVerifier`. The C and WebAssembly interfaces did not export it.
+- `crypto::secp256k1::signature_from_der`.
 - RSA support (`rsa` module, `KeyType::Rsa2048/Rsa4096`, RSA formats and
   RFC 9421 identifiers): optional in sage-spec, not covered by vectors, and
   the only remaining `cargo audit` finding (RUSTSEC-2023-0071).

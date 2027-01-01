@@ -643,7 +643,7 @@ void sage_signature_free(struct SageSignature *signature);
  * # Safety
  * The caller must ensure that:
  * - `signature` is a valid pointer
- * - `out_bytes` is a valid pointer with sufficient space (up to 72 bytes for DER-encoded signatures)
+ * - `out_bytes` is a valid pointer with sufficient space (up to 65 bytes)
  * - `out_len` is a valid pointer
  */
 SageResult sage_signature_export(const struct SageSignature *signature,
@@ -664,7 +664,7 @@ void sage_public_key_free(struct SagePublicKey *public_key);
  * # Safety
  * The caller must ensure that:
  * - `public_key` is a valid pointer
- * - `out_bytes` is a valid pointer with sufficient space (32-33 bytes)
+ * - `out_bytes` is a valid pointer with sufficient space (up to 65 bytes)
  * - `out_len` is a valid pointer
  */
 SageResult sage_public_key_export(const struct SagePublicKey *public_key,
@@ -672,7 +672,9 @@ SageResult sage_public_key_export(const struct SagePublicKey *public_key,
                                   size_t *out_len);
 
 /**
- * Import a public key from bytes
+ * Import a public key from bytes: 32 bytes for Ed25519, the canonical encoding
+ * of a point that is not of small order; 33, 64 (`X || Y`) or 65 bytes for
+ * secp256k1; 33 or 65 bytes for P-256
  *
  * # Safety
  * The caller must ensure that:
@@ -718,7 +720,8 @@ SageResult sage_key_pop_generate(const struct SageKeyPair *keypair,
                                  size_t *out_len);
 
 /**
- * Verify a key proof of possession.
+ * Verify a key proof of possession: 64 bytes for Ed25519, 65 bytes
+ * `r || s || v` for secp256k1. `key_data` is the key exactly as stored.
  *
  * # Safety
  * `key_data` and `proof` must point to their lengths; `did` NUL-terminated.
