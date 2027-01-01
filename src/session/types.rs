@@ -3,8 +3,8 @@
 #![allow(deprecated)]
 
 use crate::error::Result;
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, SystemTime};
 
 /// Default number of records per direction after which the AEAD key rotates.
 pub const DEFAULT_REKEY_INTERVAL: u64 = 256;
@@ -29,8 +29,8 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            max_age: Duration::seconds(3600),
-            idle_timeout: Duration::seconds(600),
+            max_age: Duration::from_secs(3600),
+            idle_timeout: Duration::from_secs(600),
             max_messages: 1000,
             rekey_interval: DEFAULT_REKEY_INTERVAL,
         }
@@ -57,9 +57,9 @@ pub trait Session: Send + Sync {
     /// Session id
     fn get_id(&self) -> &str;
     /// Creation time
-    fn get_created_at(&self) -> DateTime<Utc>;
+    fn get_created_at(&self) -> SystemTime;
     /// Last use
-    fn get_last_used_at(&self) -> DateTime<Utc>;
+    fn get_last_used_at(&self) -> SystemTime;
     /// Status
     fn get_status(&self) -> SessionStatus;
     /// Whether the session can no longer be used

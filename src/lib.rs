@@ -30,6 +30,7 @@ pub mod didsource010;
 pub mod hpke;
 pub mod registry010;
 mod rejection;
+mod rfc3339;
 pub mod session;
 
 #[cfg(feature = "ffi")]

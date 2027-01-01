@@ -6,6 +6,7 @@ use crate::crypto::{PublicKey, Signature, Verifier as _};
 use crate::did::{Did, KeyRef};
 use crate::jcs::{SignedObject, Value};
 use crate::rejection::{Reason, Rejection};
+use crate::rfc3339;
 
 /// Most entries of `publicKey` and of `service` (`02-jcs.md` §2).
 const MAX_ENTRIES: usize = 32;
@@ -314,59 +315,11 @@ fn base58(text: &str) -> Checked<Vec<u8>> {
         .map_err(|_| malformed("a value is not base58"))
 }
 
-/// Whether `text` is a time `YYYY-MM-DDThh:mm:ss`, with an optional fraction,
-/// and `Z` or an offset `+hh:mm`. A leap second is refused, as in the Go core.
+/// Whether `text` is an RFC 3339 time. The Go core refuses `t`, `z` and a leap
+/// second, and so does this function.
 fn is_timestamp(text: &str) -> bool {
-    let Some((time, rest)) = text.split_at_checked(19) else {
-        return false;
-    };
-    let shaped = time.bytes().enumerate().all(|(i, b)| match i {
-        4 | 7 => b == b'-',
-        10 => b == b'T',
-        13 | 16 => b == b':',
-        _ => b.is_ascii_digit(),
-    });
-    if !shaped {
-        return false;
-    }
-    let number = |at: usize, length: usize| time[at..at + length].parse().unwrap_or(u32::MAX);
-    let (year, month) = (number(0, 4), number(5, 2));
-    let zone = match rest.strip_prefix('.') {
-        Some(fraction) => fraction.trim_start_matches(|c: char| c.is_ascii_digit()),
-        None => rest,
-    };
-    (1..=12).contains(&month)
-        && (1..=days_of(year, month)).contains(&number(8, 2))
-        && number(11, 2) < 24
-        && number(14, 2) < 60
-        && number(17, 2) < 60
-        && !rest.starts_with(".Z")
-        && !rest.starts_with(".+")
-        && !rest.starts_with(".-")
-        && is_zone(zone)
-}
-
-fn is_zone(zone: &str) -> bool {
-    let two = |text: &str, below: u32| {
-        text.len() == 2
-            && text.bytes().all(|b| b.is_ascii_digit())
-            && text.parse::<u32>().is_ok_and(|number| number < below)
-    };
-    zone == "Z"
-        || zone
-            .strip_prefix(['+', '-'])
-            .and_then(|offset| offset.split_once(':'))
-            .is_some_and(|(hours, minutes)| two(hours, 24) && two(minutes, 60))
-}
-
-fn days_of(year: u32, month: u32) -> u32 {
-    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    match month {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
+    let other_form = text.contains(['t', 'z']) || text.get(17..19) == Some("60");
+    !other_form && rfc3339::parse(text).is_some()
 }
 
 #[cfg(test)]

@@ -51,7 +51,8 @@ anyhow = "1.0"
 
 # HTTP message signatures (RFC 9421)
 http = "1.5"
-chrono = { version = "0.4", features = ["serde"] }
+# Only src/rfc3339.rs uses it, for the calendar.
+jiff = { version = "1.2.0", default-features = false }
 
 # Concurrency and storage
 dashmap = "6.2"

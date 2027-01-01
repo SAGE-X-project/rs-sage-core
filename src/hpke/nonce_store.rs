@@ -5,9 +5,10 @@
 // The legacy HPKE replay store; deprecated items are used on purpose.
 #![allow(deprecated)]
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use dashmap::DashMap;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 /// Rate limit tracking for DOS prevention
 #[derive(Debug, Clone)]
@@ -16,7 +17,7 @@ struct RateLimitEntry {
     /// Number of attempts in current window
     count: usize,
     /// Window start time
-    window_start: DateTime<Utc>,
+    window_start: SystemTime,
 }
 
 /// Configuration for nonce store rate limiting
@@ -31,8 +32,8 @@ pub struct RateLimitConfig {
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            max_attempts: 100,                     // 100 attempts
-            window_duration: Duration::minutes(1), // per minute
+            max_attempts: 100,                        // 100 attempts
+            window_duration: Duration::from_secs(60), // per minute
         }
     }
 }
@@ -56,8 +57,8 @@ pub struct NonceStore {
     /// Time-to-live for nonce entries
     ttl: Duration,
 
-    /// Map of nonce keys to expiration timestamps
-    entries: Arc<DashMap<String, DateTime<Utc>>>,
+    /// Map of nonce keys to expiration times, since the Unix epoch
+    entries: Arc<DashMap<String, Duration>>,
 
     /// Rate limiting configuration (optional)
     rate_limit: Option<RateLimitConfig>,
@@ -74,10 +75,10 @@ impl NonceStore {
     ///
     /// # Example
     /// ```
-    /// use chrono::Duration;
     /// use sage_crypto_core::hpke::NonceStore;
+    /// use std::time::Duration;
     ///
-    /// let store = NonceStore::new(Duration::minutes(5));
+    /// let store = NonceStore::new(Duration::from_secs(300));
     /// ```
     pub fn new(ttl: Duration) -> Self {
         Self {
@@ -103,10 +104,10 @@ impl NonceStore {
     ///
     /// # Example
     /// ```
-    /// use chrono::Duration;
     /// use sage_crypto_core::hpke::NonceStore;
+    /// use std::time::Duration;
     ///
-    /// let store = NonceStore::new(Duration::minutes(5));
+    /// let store = NonceStore::new(Duration::from_secs(300));
     ///
     /// // First use: valid
     /// assert!(store.check_and_mark("nonce-123"));
@@ -115,8 +116,11 @@ impl NonceStore {
     /// assert!(!store.check_and_mark("nonce-123"));
     /// ```
     pub fn check_and_mark(&self, key: &str) -> bool {
-        let now = Utc::now();
-        let exp = now + self.ttl;
+        // Without a clock no nonce is known to be new.
+        let Ok(now) = clock::since_epoch() else {
+            return false;
+        };
+        let exp = now.saturating_add(self.ttl);
 
         // Lazy cleanup: remove expired entries during check
         // This is more efficient than a separate background cleanup thread
@@ -147,10 +151,10 @@ impl NonceStore {
     ///
     /// # Example
     /// ```
-    /// use chrono::Duration;
     /// use sage_crypto_core::hpke::NonceStore;
+    /// use std::time::Duration;
     ///
-    /// let store = NonceStore::new(Duration::minutes(5));
+    /// let store = NonceStore::new(Duration::from_secs(300));
     /// store.check_and_mark("nonce-1");
     /// store.check_and_mark("nonce-2");
     ///
@@ -158,8 +162,10 @@ impl NonceStore {
     /// store.cleanup_expired();
     /// ```
     pub fn cleanup_expired(&self) {
-        let now = Utc::now();
-        self.entries.retain(|_, v| *v > now);
+        // Without a clock every entry is kept.
+        if let Ok(now) = clock::since_epoch() {
+            self.entries.retain(|_, v| *v > now);
+        }
     }
 
     /// Clear a specific nonce entry
@@ -203,7 +209,7 @@ impl NonceStore {
 impl Default for NonceStore {
     /// Create a nonce store with default TTL of 5 minutes
     fn default() -> Self {
-        Self::new(Duration::minutes(5))
+        Self::new(Duration::from_secs(300))
     }
 }
 
@@ -214,7 +220,7 @@ mod tests {
 
     #[test]
     fn test_nonce_store_basic() {
-        let store = NonceStore::new(Duration::minutes(5));
+        let store = NonceStore::new(Duration::from_secs(300));
 
         // First use: should succeed
         assert!(store.check_and_mark("nonce-1"));
@@ -228,17 +234,17 @@ mod tests {
 
     #[test]
     fn test_nonce_store_expiration() {
-        let store = NonceStore::new(Duration::minutes(5));
+        let store = NonceStore::new(Duration::from_secs(300));
 
         // Fixed timestamps keep this independent of scheduler and coverage delays.
         store
             .entries
-            .insert("nonce-expiring".to_string(), DateTime::<Utc>::MAX_UTC);
+            .insert("nonce-expiring".to_string(), Duration::MAX);
         assert!(!store.check_and_mark("nonce-expiring"));
 
         store
             .entries
-            .insert("nonce-expiring".to_string(), DateTime::<Utc>::MIN_UTC);
+            .insert("nonce-expiring".to_string(), Duration::ZERO);
 
         // Lazy cleanup permits reuse only after the retained entry expires.
         assert!(store.check_and_mark("nonce-expiring"));
@@ -247,18 +253,12 @@ mod tests {
 
     #[test]
     fn test_cleanup_expired() {
-        let store = NonceStore::new(Duration::minutes(5));
+        let store = NonceStore::new(Duration::from_secs(300));
 
         // Seed expired and live entries without invoking lazy cleanup first.
-        store
-            .entries
-            .insert("nonce-1".to_string(), DateTime::<Utc>::MIN_UTC);
-        store
-            .entries
-            .insert("nonce-2".to_string(), DateTime::<Utc>::MIN_UTC);
-        store
-            .entries
-            .insert("nonce-3".to_string(), DateTime::<Utc>::MAX_UTC);
+        store.entries.insert("nonce-1".to_string(), Duration::ZERO);
+        store.entries.insert("nonce-2".to_string(), Duration::ZERO);
+        store.entries.insert("nonce-3".to_string(), Duration::MAX);
         assert_eq!(store.len(), 3);
 
         store.cleanup_expired();
@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn test_clear_for_key() {
-        let store = NonceStore::new(Duration::minutes(5));
+        let store = NonceStore::new(Duration::from_secs(300));
 
         assert!(store.check_and_mark("nonce-1"));
         assert!(!store.check_and_mark("nonce-1")); // Replay
@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn test_clear_all() {
-        let store = NonceStore::new(Duration::minutes(5));
+        let store = NonceStore::new(Duration::from_secs(300));
 
         assert!(store.check_and_mark("nonce-1"));
         assert!(store.check_and_mark("nonce-2"));
@@ -298,7 +298,7 @@ mod tests {
 
     #[test]
     fn test_concurrent_access() {
-        let store = NonceStore::new(Duration::minutes(5));
+        let store = NonceStore::new(Duration::from_secs(300));
         let store_clone = store.clone();
 
         // Spawn multiple threads trying to mark the same nonce

@@ -8,6 +8,7 @@ use crate::hpke::common::{
     combine_secrets, is_all_zero_32, kem_seal, make_ack_tag, verify_ack_tag,
 };
 use crate::hpke::types::*;
+use crate::rfc3339;
 use rand::TryRng;
 use std::sync::Arc;
 use x25519_dalek::{x25519, X25519_BASEPOINT_BYTES};
@@ -147,7 +148,7 @@ impl HpkeClient {
             info,
             export_ctx,
             nonce: uuid::Uuid::new_v4().to_string(),
-            ts: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            ts: rfc3339::now()?,
             enc,
             eph_c,
             cookie,

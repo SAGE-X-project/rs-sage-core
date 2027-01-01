@@ -1,9 +1,9 @@
-//! The clocks of the verification code. `std::time` has no clock on
-//! `wasm32-unknown-unknown`; there both functions read `Date.now()`.
+//! The clocks of the crate. `std::time` has no clock on
+//! `wasm32-unknown-unknown`; there the time comes from `Date.now()`.
 
 use crate::error::{Error, Result};
 use crate::rejection::{Reason, Rejection};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn unusable() -> Error {
     Error::Other("system time error".into())
@@ -40,16 +40,27 @@ pub(crate) fn unix_seconds() -> Result<i64> {
     i64::try_from(since_epoch()?.as_secs()).map_err(|_| unusable())
 }
 
+/// The present as a [`SystemTime`].
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn since_epoch() -> Result<Duration> {
-    use std::time::{SystemTime, UNIX_EPOCH};
+pub(crate) fn system_time() -> SystemTime {
+    SystemTime::now()
+}
+
+/// The present as a [`SystemTime`]. A clock before 1970 reads as 1970.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn system_time() -> SystemTime {
+    UNIX_EPOCH + since_epoch().unwrap_or_default()
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(crate) fn since_epoch() -> Result<Duration> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| unusable())
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn since_epoch() -> Result<Duration> {
+pub(crate) fn since_epoch() -> Result<Duration> {
     Duration::try_from_secs_f64(js_sys::Date::now() / 1000.0).map_err(|_| unusable())
 }
 

@@ -274,7 +274,7 @@ fn test_session_manager_custom_config() {
         cleanup_interval: Duration::from_secs(120),
         ..Default::default()
     };
-    config.default_session_config.max_age = chrono::Duration::hours(1);
+    config.default_session_config.max_age = Duration::from_secs(3600);
 
     let manager = SessionManager::new(config);
     let exporter = vec![0x42u8; 32];

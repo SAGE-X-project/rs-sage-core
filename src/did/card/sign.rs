@@ -11,7 +11,7 @@ use crate::did::{Did, Record, ResolvedRecord};
 use crate::error::{Error, Result};
 use crate::jcs::{self, Value};
 use crate::rejection::Rejection;
-use chrono::{DateTime, SecondsFormat};
+use crate::rfc3339;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use std::fmt;
@@ -137,9 +137,7 @@ fn object<const N: usize>(members: [(&str, Value); N]) -> Value {
 }
 
 fn timestamp(seconds: i64) -> Result<String> {
-    DateTime::from_timestamp(seconds, 0)
-        .map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true))
-        .ok_or_else(|| refuse("a time of the record is out of range"))
+    rfc3339::from_seconds(seconds).ok_or_else(|| refuse("a time of the record is out of range"))
 }
 
 // ----- the free-form object of the record -----
