@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Documentation
+- The README and the crate documentation no longer claim alignment with
+  1.0.0-draft.1. The crate claims no conformance level of SAGE
+  0.9.0-draft.1.1 yet; the next release aims at the Verifier level.
+- The README no longer lists AES-256-GCM, `no_std` support and `@query-param`.
+- `SECURITY.md` is the only security policy. It names GitHub's private
+  vulnerability reporting as the way to report; `.github/SECURITY.md` is
+  removed.
+
 ### Toolchain
 - `rust-toolchain.toml` and the CI workflows use the stable toolchain instead
   of pinning 1.88.0. `rust-version` stays 1.88, but CI no longer builds with it.

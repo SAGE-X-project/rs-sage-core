@@ -3,6 +3,13 @@
 //! This library provides core cryptographic functionality for SAGE,
 //! including Ed25519 and Secp256k1 signatures, key management,
 //! and RFC 9421 HTTP Message Signatures support.
+//!
+//! # Status
+//!
+//! The modules [`crypto`], [`jcs`], [`rfc9421`] and [`did`] are being brought to
+//! the Verifier level of SAGE 0.9.0-draft.1.1. Until the README states that
+//! level, do not use this crate as the only check in front of a protected
+//! resource.
 
 #![warn(missing_docs)]
 #![cfg_attr(not(feature = "ffi"), deny(unsafe_code))]

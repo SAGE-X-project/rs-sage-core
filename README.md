@@ -2,13 +2,11 @@
 
 Core cryptographic library for SAGE (Secure Agent Guarantee Engine) written in Rust.
 
-> **Status (2026-09-12): aligned with [sage-spec](https://github.com/SAGE-X-project/sage-spec) 1.0.0-draft.1.**
-> Signatures, JCS, RFC 9421 HTTP message signatures, session records, the HPKE
-> handshake and `did:sage` all pass the shared test vectors byte for byte
-> (`cargo test --test spec_vectors` with a sage-spec checkout). Live
-> interoperability with the Go core over the wire has not been exercised yet;
-> the tracking plan is in
-> [sage/docs/refactoring/v2/RS_SAGE_CORE_ALIGNMENT.md](https://github.com/SAGE-X-project/sage/blob/main/docs/refactoring/v2/RS_SAGE_CORE_ALIGNMENT.md).
+> **Status.** This crate does not claim a conformance level of
+> [SAGE 0.9.0-draft.1.1](https://github.com/SAGE-X-project/sage-spec/tree/main/v1)
+> yet. The next release aims at the Verifier level (chapters 01, 02, 03, 06 and
+> 07); the Peer level (HPKE, sessions and the transport envelope) comes later.
+> The modules whose names end in `010` are separate work on SAGE 0.10.0.
 
 ## Features
 
@@ -22,7 +20,7 @@ Core cryptographic library for SAGE (Secure Agent Guarantee Engine) written in R
 - **RFC 9421 HTTP Message Signatures** (sage-spec profile)
   - Request signing with `Content-Digest`, `nonce` and DID `keyid`; response signing bound to the request (`;req`)
   - Verification policies (`VerifyOptions::strict_request` / `strict_response`), replay guard, freshness window
-  - Derived components including `@query-param`; identifiers `ed25519`, `es256k`, `ecdsa-p256-sha256`
+  - Algorithm identifiers `ed25519`, `es256k`, `ecdsa-p256-sha256`
 
 - **HPKE & Secure Communication (Phase 4)** 🆕
   - HPKE handshake per sage-spec 04: RFC 9180 base mode (X25519-HKDF-SHA256, ChaCha20-Poly1305, export), E2E X25519 combiner, signed JCS envelope with ACK tag
@@ -43,20 +41,15 @@ Core cryptographic library for SAGE (Secure Agent Guarantee Engine) written in R
   - Secure key storage utilities
 
 - **Multi-platform Support**
-  - Native Rust library (no_std compatible core)
+  - Native Rust library
   - C FFI bindings for Go/C integration
   - WebAssembly for browser/Node.js
   - Cross-platform build support (Linux, macOS, Windows)
 
-- **Production Security (Phase 6)** 🆕
-  - AES-256-GCM authenticated encryption (NIST SP 800-38D)
-  - Constant-time cryptographic operations
-  - Secure memory clearing with Zeroizing
-  - Cryptographically secure RNG (OsRng)
-  - Forward secrecy with ephemeral keys
-  - Replay protection with nonce tracking
-  - Security audited dependencies
-  - Comprehensive test coverage (207 tests)
+- **Key and secret handling**
+  - Key generation and nonces from the random number generator of the operating system
+  - Session keys and handshake secrets are held in buffers that are zeroized on drop
+  - Handshake tags and MACs are compared in constant time
 
 ## Usage
 
@@ -321,7 +314,6 @@ Detailed performance benchmarks:
 | Secp256k1 Sign | ~31.4 µs | ECDSA |
 | HPKE Handshake | ~119 µs | Full handshake |
 | Session Create | ~6.9 µs | From exporter secret |
-| AES-256-GCM Encrypt | ~1-2 µs | Hardware accelerated |
 
 Run benchmarks: `cargo bench`
 
@@ -329,11 +321,8 @@ Run benchmarks: `cargo bench`
 
 ### Security Policy
 
-Please review our [Security Policy](SECURITY.md) for:
-- Reporting vulnerabilities responsibly
-- Known security issues and mitigations
-- Security best practices
-- Supported versions
+The [Security Policy](SECURITY.md) says how to report a vulnerability in
+private and which versions get fixes.
 
 ### Scope (2026-09)
 
