@@ -25,14 +25,12 @@ crypto-bigint = { version = "0.7.8", default-features = false }
 rand = "0.10"
 sha2 = "0.11"
 
-# Phase 4: HPKE and Session Management
+# HPKE and sessions
 x25519-dalek = "3.0"
 hkdf = "0.13"
 hmac = "0.13"
 subtle = "2.5"
 zeroize = { version = "1.7", features = ["derive"] }
-
-# Phase 6: Production Security (AES-GCM)
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
 hpke = { version = "0.15", default-features = false, features = ["x25519", "alloc", "chacha", "getrandom"] }
 
@@ -40,14 +38,12 @@ hpke = { version = "0.15", default-features = false, features = ["x25519", "allo
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 base64 = "0.23"
-base58 = "0.2"
 bs58 = "0.5"
 hex = "0.4"
 pem = "4.0"
 
 # Error handling
 thiserror = "2.0"
-anyhow = "1.0"
 
 # HTTP message signatures (RFC 9421)
 http = "1.5"
@@ -59,10 +55,8 @@ dashmap = "6.2"
 parking_lot = "0.12"
 uuid = { version = ">=1.6, <1.27", features = ["v4", "js"] }
 tokio = { version = "1.0", features = ["rt", "time", "sync"] }
-async-trait = "0.1"
 
-
-# Blockchain integration (Phase 9) - Re-implemented with alloy (safe replacement for ethers)
+# Keccak-256 for Ethereum addresses and secp256k1 signatures
 tiny-keccak = { version = "2.0", features = ["keccak"] }
 
 # FFI support
@@ -70,9 +64,7 @@ libc = { version = "0.2", optional = true }
 
 # WASM support
 wasm-bindgen = { version = "0.2", optional = true }
-wasm-bindgen-futures = { version = "0.4", optional = true }
 js-sys = { version = "0.3", optional = true }
-web-sys = { version = "0.3", features = ["Headers", "Request", "Response"], optional = true }
 getrandom = { version = "0.4", features = ["wasm_js"], optional = true }
 console_error_panic_hook = { version = "0.1", optional = true }
 
@@ -107,7 +99,7 @@ rustls = { version = "=0.23.46", default-features = false, features = ["std", "r
 [features]
 default = []
 ffi = ["libc"]
-wasm = ["wasm-bindgen", "wasm-bindgen-futures", "js-sys", "web-sys", "getrandom", "console_error_panic_hook"]
+wasm = ["wasm-bindgen", "js-sys", "getrandom", "console_error_panic_hook"]
 
 [profile.release]
 opt-level = 3
