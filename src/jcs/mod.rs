@@ -5,7 +5,11 @@
 //! number literals verbatim so that canonicalisation never depends on how
 //! another library parsed them.
 
+mod signed;
+
 use crate::error::{Error, Result};
+
+pub use signed::SignedObject;
 
 /// A parsed JSON value with the number literal preserved.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,51 +28,70 @@ pub enum Value {
     Object(Vec<(String, Value)>),
 }
 
-/// The deepest nesting of arrays and objects that [`canonicalize`] reads.
-const MAX_DEPTH: usize = 128;
+/// What a parse refuses beyond malformed JSON.
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Deepest nesting of arrays and objects.
+    depth: usize,
+    /// Most members of an object and elements of an array.
+    entries: usize,
+    /// The rules for signed JSON: no numbers, no two member names that differ
+    /// only in case, and exactly four hex digits after `\u`.
+    signed: bool,
+}
 
-/// Canonicalise a JSON document. Arrays and objects may be nested 128 deep;
-/// deeper input is refused.
+impl Limits {
+    const NONE: Limits = Limits {
+        depth: usize::MAX,
+        entries: usize::MAX,
+        signed: false,
+    };
+}
+
+/// Canonicalise a JSON document (sage-spec `02-jcs.md` §1). Arrays and objects
+/// may be nested 128 deep; deeper input is refused.
 ///
-/// This historical entry point has no size or member limits and normalises
-/// `-0`. It is not a SAGE 0.10.0 validation entry point; use
-/// [`crate::guard010::canonicalize`] for 0.10.0 JSON.
-#[deprecated(
-    since = "0.4.0",
-    note = "use guard010::canonicalize, or guard010::canonical_manifest for manifests"
-)]
+/// This is the algorithm only: it accepts numbers and has no limit on size or
+/// members. Read received signed JSON with [`SignedObject`], and use
+/// [`crate::guard010::canonicalize`] for SAGE 0.10.0 JSON.
 pub fn canonicalize(input: &[u8]) -> Result<Vec<u8>> {
-    canonical_within(input, MAX_DEPTH)
+    canonical_within(
+        input,
+        Limits {
+            depth: 128,
+            ..Limits::NONE
+        },
+    )
 }
 
 /// The shared implementation behind [`canonicalize`], without its depth limit.
-/// SAGE 0.10.0 modules call it directly so that they do not depend on the
-/// historical public entry point.
+/// SAGE 0.10.0 modules call it directly and bound the input themselves.
 pub(crate) fn canonical(input: &[u8]) -> Result<Vec<u8>> {
-    canonical_within(input, usize::MAX)
+    canonical_within(input, Limits::NONE)
 }
 
-fn canonical_within(input: &[u8], max_depth: usize) -> Result<Vec<u8>> {
-    let text = std::str::from_utf8(input)
-        .map_err(|e| Error::ValidationError(format!("jcs: invalid UTF-8: {e}")))?;
-    let value = parse_within(text, max_depth)?;
-    let mut out = String::with_capacity(text.len());
+fn canonical_within(input: &[u8], limits: Limits) -> Result<Vec<u8>> {
+    let value = parse_within(input, limits)?;
+    let mut out = String::with_capacity(input.len());
     write_value(&value, &mut out)?;
     Ok(out.into_bytes())
 }
 
 /// Parse a JSON document into a [`Value`]. The caller bounds the size and the
-/// nesting of `text`; [`canonicalize`] has a limit of its own.
+/// nesting of `text`; [`canonicalize`] and [`SignedObject::parse`] have limits
+/// of their own.
 pub fn parse(text: &str) -> Result<Value> {
-    parse_within(text, usize::MAX)
+    parse_within(text.as_bytes(), Limits::NONE)
 }
 
-fn parse_within(text: &str, max_depth: usize) -> Result<Value> {
+fn parse_within(input: &[u8], limits: Limits) -> Result<Value> {
+    let text = std::str::from_utf8(input)
+        .map_err(|e| Error::ValidationError(format!("jcs: invalid UTF-8: {e}")))?;
     let mut p = Parser {
         s: text.as_bytes(),
         i: 0,
         depth: 0,
-        max_depth,
+        limits,
     };
     p.ws();
     let v = p.value()?;
@@ -91,7 +114,7 @@ struct Parser<'a> {
     i: usize,
     /// Arrays and objects that are open at `i`.
     depth: usize,
-    max_depth: usize,
+    limits: Limits,
 }
 
 impl Parser<'_> {
@@ -126,7 +149,12 @@ impl Parser<'_> {
             Some(b'"') => self.string().map(Value::String),
             Some(b'[') => self.array(),
             Some(b'{') => self.object(),
-            Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
+            Some(c) if c == b'-' || c.is_ascii_digit() => {
+                if self.limits.signed {
+                    return Err(self.err("signed JSON has no numbers"));
+                }
+                self.number()
+            }
             _ => Err(self.err("unexpected character")),
         }
     }
@@ -235,6 +263,10 @@ impl Parser<'_> {
         }
         let h =
             std::str::from_utf8(&self.s[self.i..self.i + 4]).map_err(|_| self.err("bad hex"))?;
+        // `from_str_radix` also reads a sign.
+        if self.limits.signed && h.starts_with('+') {
+            return Err(self.err("bad hex"));
+        }
         let v = u32::from_str_radix(h, 16).map_err(|_| self.err("bad hex"))?;
         self.i += 4;
         Ok(v)
@@ -242,11 +274,19 @@ impl Parser<'_> {
 
     /// Steps over the bracket that opens an array or object.
     fn open(&mut self) -> Result<()> {
-        if self.depth == self.max_depth {
+        if self.depth == self.limits.depth {
             return Err(self.err("nesting is too deep"));
         }
         self.depth += 1;
         self.i += 1;
+        Ok(())
+    }
+
+    /// Whether an array or object that has `len` entries may have another.
+    fn room(&self, len: usize) -> Result<()> {
+        if len == self.limits.entries {
+            return Err(self.err("too many members or elements"));
+        }
         Ok(())
     }
 
@@ -266,6 +306,7 @@ impl Parser<'_> {
         }
         loop {
             self.ws();
+            self.room(items.len())?;
             items.push(self.value()?);
             self.ws();
             match self.peek() {
@@ -292,9 +333,13 @@ impl Parser<'_> {
             if self.peek() != Some(b'"') {
                 return Err(self.err("expected object key"));
             }
+            self.room(members.len())?;
             let key = self.string()?;
             if members.iter().any(|(k, _)| *k == key) {
                 return Err(self.err("duplicate object key"));
+            }
+            if self.limits.signed && members.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                return Err(self.err("object keys differ only in case"));
             }
             self.ws();
             self.expect(":")?;
@@ -340,25 +385,27 @@ fn write_value(v: &Value, out: &mut String) -> Result<()> {
             }
             out.push(']');
         }
-        Value::Object(members) => {
-            let mut sorted: Vec<&(String, Value)> = members.iter().collect();
-            sorted.sort_by(|a, b| {
-                a.0.encode_utf16()
-                    .collect::<Vec<u16>>()
-                    .cmp(&b.0.encode_utf16().collect::<Vec<u16>>())
-            });
-            out.push('{');
-            for (i, (k, v)) in sorted.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_string(k, out);
-                out.push(':');
-                write_value(v, out)?;
-            }
-            out.push('}');
-        }
+        Value::Object(members) => write_object(members.iter().collect(), out)?,
     }
+    Ok(())
+}
+
+fn write_object(mut members: Vec<&(String, Value)>, out: &mut String) -> Result<()> {
+    members.sort_by(|a, b| {
+        a.0.encode_utf16()
+            .collect::<Vec<u16>>()
+            .cmp(&b.0.encode_utf16().collect::<Vec<u16>>())
+    });
+    out.push('{');
+    for (i, (k, v)) in members.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_string(k, out);
+        out.push(':');
+        write_value(v, out)?;
+    }
+    out.push('}');
     Ok(())
 }
 
@@ -431,7 +478,6 @@ pub fn number_to_string(literal: &str) -> Result<String> {
 }
 
 #[cfg(test)]
-#[allow(deprecated)] // tests of the legacy entry point
 mod tests {
     use super::*;
 
@@ -513,6 +559,16 @@ mod tests {
         assert_eq!(canonicalize(wide.as_bytes()).unwrap(), wide.as_bytes());
         // Unclosed input is refused at the limit too.
         assert!(canonicalize("[".repeat(100_000).as_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_rules_for_signed_json_do_not_apply_to_other_json() {
+        let long = format!("[{}]", vec!["1"; 1000].join(","));
+        for text in [r#"{"A":1,"a":{"b":-0.5}}"#, &long] {
+            assert_eq!(canonicalize(text.as_bytes()).unwrap(), text.as_bytes());
+            assert_eq!(to_string(&parse(text).unwrap()).unwrap(), text);
+            assert!(SignedObject::parse(text.as_bytes()).is_err());
+        }
     }
 
     #[test]

@@ -25,14 +25,13 @@
 ### Deprecated
 - Legacy APIs with a SAGE 0.10.0 replacement carry `#[deprecated(since = "0.4.0")]`
   (docs/legacy-010-deprecation.md, class A) and keep their behavior:
-  - `jcs::canonicalize` -> `guard010::canonicalize` (or `guard010::canonical_manifest`)
   - `hpke::combine_secrets`, `make_ack_tag`, `verify_ack_tag`, `derive_traffic_keys`, `InfoBuilder`, `DefaultInfoBuilder` -> `combine_secrets_010`, `make_ack_tag_010`, `verify_ack_tag_010`, `build_domains_010`
   - `HpkeClient*`, `HpkeServer*`, `NonceStore` -> `hpke::completion010::CompletionEndpoint010`, `ReplayStore010`, `ReplayJournal010`
   - `session::SecureSession`, `Session`, `SessionConfig`, `derive_session_seed`, `compute_session_id` -> `session::RecordSession010` through `CompletionEndpoint010`
 - Intended legacy users keep them under a scoped `#[allow(deprecated)]` with a
-  reason: the legacy modules themselves, `SessionManager`, the A2A card proof,
-  the C and WASM surfaces (kept unchanged), the sage-spec 1.0.0-draft.1 vector
-  runner, and the tests, benches and example of these APIs.
+  reason: the legacy modules themselves, `SessionManager`, the C and WASM
+  surfaces, the sage-spec 1.0.0-draft.1 vector runner, and the tests, benches
+  and example of these APIs.
 
 ### Added
 - `guard010::canonical_manifest` validates an artifact manifest under the
@@ -42,6 +41,11 @@
   replacement because its general member limit is lower.
 - `did::Did`, a parsed `did:sage` DID that prints and compares in canonical
   form, and `did::KeyRef`, a `keyid` of a DID and an optional `#key-<n>`.
+- `jcs::SignedObject` reads received signed JSON by the rules of sage-spec
+  0.9.0-draft.1.1, 02 §2: at most 64 KiB, 16 levels and 256 members or
+  elements, no numbers, and no member names that differ only in case. It gives
+  the canonical bytes without the signature member and the members themselves
+  from one parse. `jcs::canonicalize` keeps its behavior for other JSON.
 
 ### Changed (behavior)
 - Signatures have one encoding per algorithm, in Rust, C and WebAssembly

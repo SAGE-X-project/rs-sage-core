@@ -3,6 +3,7 @@
 use crate::input::{bytes, key_pair, key_type, text, unusable, Unusable};
 use crate::{differ, note, refused, reproduced, Outcome, Vector, Verdict};
 use sage_crypto_core::crypto::{KeyType, PublicKey, Signature, Signer, Verifier};
+use sage_crypto_core::jcs::{canonicalize, SignedObject};
 use sage_crypto_core::rfc9421::SignatureAlgorithm;
 use sha2::{Digest, Sha256};
 
@@ -98,17 +99,20 @@ fn crypto_reject(v: &Vector) -> Result<Verdict, Unusable> {
     ))
 }
 
+/// Reject vectors are texts of received signed objects, accept vectors show the
+/// canonical form of any JSON.
 pub fn jcs(v: &Vector) -> Result<Outcome, Unusable> {
     let input = match text(&v.input, "json") {
         Ok(json) => json.as_bytes().to_vec(),
         Err(_) => bytes(&v.input, "json_hex")?,
     };
-    let result = sage_crypto_core::jcs::canonicalize(&input);
     if v.is_reject() {
-        return Ok(refused(result.map(|_| ()).map_err(|e| e.to_string())));
+        let read = SignedObject::parse(&input);
+        return Ok(refused(read.map(|_| ()).map_err(|e| e.to_string())));
     }
     let mut out = Vec::new();
-    match result {
+    // The accept vectors contain numbers, which signed objects may not.
+    match canonicalize(&input) {
         Ok(got) => {
             differ(
                 &mut out,

@@ -16,7 +16,6 @@ use std::path::PathBuf;
 #[derive(Deserialize)]
 struct File {
     suite: String,
-    spec_version: String,
     vectors: Vec<Vector>,
 }
 
@@ -56,39 +55,6 @@ fn str_field<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
     v.get(key)
         .and_then(|x| x.as_str())
         .unwrap_or_else(|| panic!("missing string field {key}"))
-}
-
-#[test]
-fn jcs_suite() {
-    let f = load("jcs");
-    println!("jcs: spec {}", f.spec_version);
-    let mut failures = Vec::new();
-    for v in &f.vectors {
-        assert_eq!(v.mode, "deterministic", "{}", v.name);
-        let input = str_field(&v.input, "json");
-        let want = str_field(&v.output, "canonical");
-        let want_hex = str_field(&v.output, "canonical_hex");
-        match sage_crypto_core::jcs::canonicalize(input.as_bytes()) {
-            Ok(got) => {
-                if got != want.as_bytes() || hex::encode(&got) != want_hex {
-                    failures.push(format!(
-                        "{}: got {:?}, want {:?}",
-                        v.name,
-                        String::from_utf8_lossy(&got),
-                        want
-                    ));
-                } else {
-                    println!("pass jcs/{}", v.name);
-                }
-            }
-            Err(e) => failures.push(format!("{}: {e}", v.name)),
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "jcs vectors failed:\n{}",
-        failures.join("\n")
-    );
 }
 
 fn seed_from_label(label: &str) -> [u8; 32] {

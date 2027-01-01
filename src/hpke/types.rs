@@ -253,7 +253,6 @@ pub struct ServerSigEnvelope {
     pub sig_b64: Option<String>,
 }
 
-#[allow(deprecated)] // legacy handshake envelope
 impl ServerSigEnvelope {
     /// JCS bytes of the envelope without `sigB64` (what is signed).
     pub fn canonical_bytes(&self) -> Result<Vec<u8>> {

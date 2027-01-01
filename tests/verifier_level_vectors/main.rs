@@ -22,8 +22,6 @@
 //!
 //! An input that this file cannot turn into arguments is `not run`, never a
 //! refusal, and a panic is a failure. A suite fails unless every vector passes.
-// The draft.1 vectors are defined by the legacy APIs.
-#![allow(deprecated)]
 
 mod did;
 mod http_signatures;
@@ -183,7 +181,6 @@ fn crypto_vectors() {
 }
 
 #[test]
-#[ignore = "not complete yet; run with --ignored"]
 fn jcs_vectors() {
     run_suite("jcs", "jcs", primitives::jcs);
 }
