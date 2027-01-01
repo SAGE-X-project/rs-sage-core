@@ -7,6 +7,7 @@
 
 mod c;
 mod did;
+mod errors;
 mod faults;
 mod http;
 mod peers;

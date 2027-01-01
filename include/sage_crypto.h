@@ -322,8 +322,9 @@ SageResult sage_init(void);
 const char *sage_version(void);
 
 /**
- * The message of the last error of this thread, for the local log, or NULL.
- * It is valid until the next call of this library by the thread.
+ * The message of the last error of this thread, for the local log, or NULL when
+ * there was none. Every function that returns an error sets it. It is valid
+ * until the next call of this library by the thread.
  */
 const char *sage_last_error(void);
 
@@ -361,8 +362,8 @@ void sage_replay_guard_free(struct SageReplayGuard *guard);
 
 /**
  * The DID that the signature in `headers` names, in canonical form and
- * without NUL. Nothing is verified: read the record of this DID, then check
- * the message with it.
+ * without NUL. It has at most 261 bytes. Nothing is verified: read the record
+ * of this DID, then check the message with it.
  *
  * Use it for requests. A client knows who answers its request and gives
  * that DID to `sage_http_check_response`, not the one that the response names.
@@ -491,7 +492,7 @@ SageResult sage_keypair_export_format(const struct SageKeyPair *keypair,
                                       size_t *out_len);
 
 /**
- * Import a key pair from a specific format
+ * Import a key pair from raw bytes. Every other format gives `Unsupported`.
  *
  * # Safety
  * The caller must ensure that:
@@ -523,7 +524,7 @@ SageResult sage_public_key_export_format(const struct SagePublicKey *public_key,
                                          size_t *out_len);
 
 /**
- * Import a public key from a specific format
+ * Import a public key from raw bytes. Every other format gives `Unsupported`.
  *
  * # Safety
  * The caller must ensure that:
@@ -540,7 +541,8 @@ SageResult sage_public_key_import_format(enum SageKeyType key_type,
                                          struct SagePublicKey **out_public_key);
 
 /**
- * Export a key pair to PEM format (convenience function)
+ * Export a key pair to PEM format (convenience function). The text has the raw
+ * bytes of the private key, not PKCS#8.
  *
  * # Safety
  * The caller must ensure that:
@@ -550,7 +552,8 @@ SageResult sage_public_key_import_format(enum SageKeyType key_type,
 SageResult sage_keypair_to_pem(const struct SageKeyPair *keypair, char **out_pem);
 
 /**
- * Import a key pair from PEM format (convenience function)
+ * Import a key pair from PEM format. It is not implemented and gives
+ * `Unsupported`; `sage_keypair_import` reads the raw bytes.
  *
  * # Safety
  * The caller must ensure that:
@@ -563,7 +566,8 @@ SageResult sage_keypair_from_pem(enum SageKeyType key_type,
                                  struct SageKeyPair **out_keypair);
 
 /**
- * Export a public key to PEM format (convenience function)
+ * Export a public key to PEM format (convenience function). The text has the raw
+ * bytes of the key, not SubjectPublicKeyInfo.
  *
  * # Safety
  * The caller must ensure that:
@@ -573,7 +577,8 @@ SageResult sage_keypair_from_pem(enum SageKeyType key_type,
 SageResult sage_public_key_to_pem(const struct SagePublicKey *public_key, char **out_pem);
 
 /**
- * Import a public key from PEM format (convenience function)
+ * Import a public key from PEM format. It is not implemented and gives
+ * `Unsupported`; `sage_public_key_import` reads the raw bytes.
  *
  * # Safety
  * The caller must ensure that:
@@ -630,6 +635,10 @@ SageResult sage_http_signer_sign_request(const struct SageHttpSigner *signer,
  * Sign a response bound to the request it answers (reference responder
  * component set). Returns the headers to add to the response. `request` is the
  * signed request as received, with its body.
+ *
+ * Verify the request first (`sage_http_check_request`). This function checks
+ * the form of the signature fields of `request` and that the body matches
+ * `Content-Digest`, not the signature.
  *
  * # Safety
  * All pointers must be valid; `out_signed_headers` must have room for
@@ -737,7 +746,7 @@ SageResult sage_keypair_import(enum SageKeyType key_type,
  * # Safety
  * The caller must ensure that:
  * - `keypair` is a valid pointer
- * - `message` is a valid pointer to message bytes
+ * - `message` is a valid pointer to message bytes, or NULL when there are none
  * - `message_len` is the correct length
  * - `out_signature` is a valid pointer to a `*mut SageSignature`
  */
@@ -752,7 +761,7 @@ SageResult sage_sign(const struct SageKeyPair *keypair,
  * # Safety
  * The caller must ensure that:
  * - `keypair` is a valid pointer
- * - `message` is a valid pointer to message bytes
+ * - `message` is a valid pointer to message bytes, or NULL when there are none
  * - `message_len` is the correct length
  * - `signature` is a valid pointer
  */
@@ -767,7 +776,7 @@ SageResult sage_verify_with_keypair(const struct SageKeyPair *keypair,
  * # Safety
  * The caller must ensure that:
  * - `public_key` is a valid pointer
- * - `message` is a valid pointer to message bytes
+ * - `message` is a valid pointer to message bytes, or NULL when there are none
  * - `message_len` is the correct length
  * - `signature` is a valid pointer
  */
@@ -853,7 +862,9 @@ SageResult sage_jcs_canonicalize(const unsigned char *input_ptr,
  *
  * It reads the JSON by the rules for signed JSON (sage-spec 02 §2): at most 64
  * KiB, 16 levels and 256 members or elements, no numbers, and no two names
- * that differ only in case. Agent cards have `sage_card_check`.
+ * that differ only in case. Other JSON gives `VerificationFailed`, with the
+ * reason in `sage_last_error`. Pass the bytes as they were received. A buffer
+ * of `input_len` bytes is large enough. Agent cards have `sage_card_check`.
  *
  * # Safety
  * `input_ptr` must point to `input_len` bytes; `signature_member` must be a
@@ -868,6 +879,7 @@ SageResult sage_jcs_canonicalize_signed(const unsigned char *input_ptr,
 /**
  * The canonical form of a DID, without NUL. Look a DID up in the registry and
  * compare it in this form: `did:sage:eth:0xabc` is `did:sage:ethereum:0xabc`.
+ * It has at most 261 bytes. Other text gives `VerificationFailed`.
  *
  * # Safety
  * `did` must be a NUL-terminated string; buffer convention for `out`.
@@ -877,7 +889,8 @@ SageResult sage_did_canonical(const char *did, unsigned char *out, size_t *out_l
 /**
  * Whether `did` is a well-formed `did:sage:<chain>:<identifier>` of at most
  * 256 bytes: non-empty segments of letters, digits, `-`, `.`, `_` and `~`,
- * separated by `:`. A DID with a fragment is refused.
+ * separated by `:`. A DID with a fragment is refused. Other text gives
+ * `VerificationFailed`.
  *
  * # Safety
  * `did` must be a NUL-terminated string.
@@ -898,7 +911,8 @@ SageResult sage_key_pop_generate(const struct SageKeyPair *keypair,
 
 /**
  * Verify a key proof of possession: 64 bytes for Ed25519, 65 bytes
- * `r || s || v` for secp256k1. `key_data` is the key exactly as stored.
+ * `r || s || v` for secp256k1. `did` and `key_data` are exactly as stored. A
+ * proof that is not valid, for whatever reason, gives `VerificationFailed`.
  *
  * # Safety
  * `key_data` and `proof` must point to their lengths; `did` NUL-terminated.
@@ -962,7 +976,9 @@ SageResult sage_session_encrypt(const struct SageSession *session,
 
 /**
  * Decrypt a record (inbound direction for role sessions). `aad` may be NULL
- * when `aad_len` is 0.
+ * when `aad_len` is 0. A record that does not open gives `VerificationFailed`.
+ * Pass a buffer of `record_len` bytes, which is large enough: a record is
+ * opened once, also when its text does not fit.
  *
  * # Safety
  * Pointers must be valid; buffer convention for `out`.

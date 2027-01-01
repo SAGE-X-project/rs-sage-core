@@ -4,7 +4,7 @@ use crate::crypto::{KeyPair, KeyType, PublicKey};
 use crate::error::Error;
 use crate::rejection::{Reason, Rejection};
 use libc::{c_char, c_int, c_uchar, size_t};
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::ptr;
 use std::slice;
 

@@ -1,5 +1,8 @@
 //! FFI functions for key format operations (PEM, DER, etc.)
+//!
+//! Keys are exported in every format and imported from raw bytes only.
 
+use super::http::bytes_at;
 use super::*;
 use crate::formats::{KeyExporter, KeyFormat};
 
@@ -28,6 +31,22 @@ impl From<SageKeyFormat> for KeyFormat {
     }
 }
 
+/// The bytes of a key to import. Raw bytes are the only format that is read.
+unsafe fn raw_key<'a>(
+    format: SageKeyFormat,
+    data: *const c_uchar,
+    data_len: size_t,
+) -> crate::error::Result<&'a [u8]> {
+    match format {
+        SageKeyFormat::Raw => bytes_at(data, data_len, "data"),
+        _ => Err(unread()),
+    }
+}
+
+fn unread() -> Error {
+    Error::Unsupported("keys are imported from raw bytes only".into())
+}
+
 /// Export a key pair to a specific format
 ///
 /// # Safety
@@ -44,7 +63,7 @@ pub unsafe extern "C" fn sage_keypair_export_format(
     out_len: *mut size_t,
 ) -> SageResult {
     if keypair.is_null() || out_data.is_null() || out_len.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     let keypair = &(*keypair).inner;
@@ -54,18 +73,18 @@ pub unsafe extern "C" fn sage_keypair_export_format(
         Ok(exported_data) => {
             if exported_data.len() > *out_len {
                 *out_len = exported_data.len();
-                return SageErrorCode::InvalidInput.into();
+                return too_small();
             }
 
             ptr::copy_nonoverlapping(exported_data.as_ptr(), out_data, exported_data.len());
             *out_len = exported_data.len();
             SageErrorCode::Success.into()
         }
-        Err(e) => SageErrorCode::from(e).into(),
+        Err(e) => fail(e),
     }
 }
 
-/// Import a key pair from a specific format
+/// Import a key pair from raw bytes. Every other format gives `Unsupported`.
 ///
 /// # Safety
 /// The caller must ensure that:
@@ -83,19 +102,18 @@ pub unsafe extern "C" fn sage_keypair_import_format(
     out_keypair: *mut *mut SageKeyPair,
 ) -> SageResult {
     if data.is_null() || out_keypair.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
-    let data_slice = slice::from_raw_parts(data, data_len);
-    let _key_format = KeyFormat::from(format);
-
-    match KeyPair::from_private_key_bytes(key_type.into(), data_slice) {
+    let key = raw_key(format, data, data_len)
+        .and_then(|key| KeyPair::from_private_key_bytes(key_type.into(), key));
+    match key {
         Ok(keypair) => {
             let boxed = Box::new(SageKeyPair { inner: keypair });
             *out_keypair = Box::into_raw(boxed);
             SageErrorCode::Success.into()
         }
-        Err(e) => SageErrorCode::from(e).into(),
+        Err(e) => fail(e),
     }
 }
 
@@ -115,7 +133,7 @@ pub unsafe extern "C" fn sage_public_key_export_format(
     out_len: *mut size_t,
 ) -> SageResult {
     if public_key.is_null() || out_data.is_null() || out_len.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     let public_key = &(*public_key).inner;
@@ -125,18 +143,18 @@ pub unsafe extern "C" fn sage_public_key_export_format(
         Ok(exported_data) => {
             if exported_data.len() > *out_len {
                 *out_len = exported_data.len();
-                return SageErrorCode::InvalidInput.into();
+                return too_small();
             }
 
             ptr::copy_nonoverlapping(exported_data.as_ptr(), out_data, exported_data.len());
             *out_len = exported_data.len();
             SageErrorCode::Success.into()
         }
-        Err(e) => SageErrorCode::from(e).into(),
+        Err(e) => fail(e),
     }
 }
 
-/// Import a public key from a specific format
+/// Import a public key from raw bytes. Every other format gives `Unsupported`.
 ///
 /// # Safety
 /// The caller must ensure that:
@@ -154,23 +172,23 @@ pub unsafe extern "C" fn sage_public_key_import_format(
     out_public_key: *mut *mut SagePublicKey,
 ) -> SageResult {
     if data.is_null() || out_public_key.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
-    let data_slice = slice::from_raw_parts(data, data_len);
-    let _key_format = KeyFormat::from(format);
-
-    match PublicKey::from_bytes(key_type.into(), data_slice) {
+    let key =
+        raw_key(format, data, data_len).and_then(|key| PublicKey::from_bytes(key_type.into(), key));
+    match key {
         Ok(public_key) => {
             let boxed = Box::new(SagePublicKey { inner: public_key });
             *out_public_key = Box::into_raw(boxed);
             SageErrorCode::Success.into()
         }
-        Err(e) => SageErrorCode::from(e).into(),
+        Err(e) => fail(e),
     }
 }
 
-/// Export a key pair to PEM format (convenience function)
+/// Export a key pair to PEM format (convenience function). The text has the raw
+/// bytes of the private key, not PKCS#8.
 ///
 /// # Safety
 /// The caller must ensure that:
@@ -182,7 +200,7 @@ pub unsafe extern "C" fn sage_keypair_to_pem(
     out_pem: *mut *mut c_char,
 ) -> SageResult {
     if keypair.is_null() || out_pem.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     let keypair = &(*keypair).inner;
@@ -193,11 +211,12 @@ pub unsafe extern "C" fn sage_keypair_to_pem(
             *out_pem = string_to_c(&pem_str);
             SageErrorCode::Success.into()
         }
-        Err(e) => SageErrorCode::from(e).into(),
+        Err(e) => fail(e),
     }
 }
 
-/// Import a key pair from PEM format (convenience function)
+/// Import a key pair from PEM format. It is not implemented and gives
+/// `Unsupported`; `sage_keypair_import` reads the raw bytes.
 ///
 /// # Safety
 /// The caller must ensure that:
@@ -211,25 +230,15 @@ pub unsafe extern "C" fn sage_keypair_from_pem(
     out_keypair: *mut *mut SageKeyPair,
 ) -> SageResult {
     if pem_data.is_null() || out_keypair.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
-    let pem_str = match CStr::from_ptr(pem_data).to_str() {
-        Ok(s) => s,
-        Err(_) => return SageErrorCode::InvalidInput as SageResult,
-    };
-
-    match KeyPair::from_private_key_bytes(key_type.into(), pem_str.as_bytes()) {
-        Ok(keypair) => {
-            let boxed = Box::new(SageKeyPair { inner: keypair });
-            *out_keypair = Box::into_raw(boxed);
-            SageErrorCode::Success.into()
-        }
-        Err(e) => SageErrorCode::from(e).into(),
-    }
+    let _ = key_type;
+    fail(unread())
 }
 
-/// Export a public key to PEM format (convenience function)
+/// Export a public key to PEM format (convenience function). The text has the raw
+/// bytes of the key, not SubjectPublicKeyInfo.
 ///
 /// # Safety
 /// The caller must ensure that:
@@ -241,7 +250,7 @@ pub unsafe extern "C" fn sage_public_key_to_pem(
     out_pem: *mut *mut c_char,
 ) -> SageResult {
     if public_key.is_null() || out_pem.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
     let public_key = &(*public_key).inner;
@@ -252,11 +261,12 @@ pub unsafe extern "C" fn sage_public_key_to_pem(
             *out_pem = string_to_c(&pem_str);
             SageErrorCode::Success.into()
         }
-        Err(e) => SageErrorCode::from(e).into(),
+        Err(e) => fail(e),
     }
 }
 
-/// Import a public key from PEM format (convenience function)
+/// Import a public key from PEM format. It is not implemented and gives
+/// `Unsupported`; `sage_public_key_import` reads the raw bytes.
 ///
 /// # Safety
 /// The caller must ensure that:
@@ -270,20 +280,9 @@ pub unsafe extern "C" fn sage_public_key_from_pem(
     out_public_key: *mut *mut SagePublicKey,
 ) -> SageResult {
     if pem_data.is_null() || out_public_key.is_null() {
-        return SageErrorCode::InvalidInput.into();
+        return null_argument();
     }
 
-    let pem_str = match CStr::from_ptr(pem_data).to_str() {
-        Ok(s) => s,
-        Err(_) => return SageErrorCode::InvalidInput as SageResult,
-    };
-
-    match PublicKey::from_bytes(key_type.into(), pem_str.as_bytes()) {
-        Ok(public_key) => {
-            let boxed = Box::new(SagePublicKey { inner: public_key });
-            *out_public_key = Box::into_raw(boxed);
-            SageErrorCode::Success.into()
-        }
-        Err(e) => SageErrorCode::from(e).into(),
-    }
+    let _ = key_type;
+    fail(unread())
 }
