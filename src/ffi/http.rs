@@ -715,7 +715,7 @@ mod tests {
             SignatureComponent::TargetUri,
             SignatureComponent::Authority,
         ];
-        for (created, expected) in [(now, OK), (i64::MIN, REFUSED), (i64::MAX, REFUSED)] {
+        for (created, expected) in [(now, OK), (0, REFUSED), (999_999_999_999_999, REFUSED)] {
             let params = SignatureParams {
                 key_id: Some(DID.into()),
                 created: Some(created),

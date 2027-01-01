@@ -65,12 +65,14 @@ fn bench_http_sign_request(c: &mut Criterion) {
                 .body(b"test body".to_vec())
                 .unwrap();
 
-            let signer = HttpSigner::new(keypair.clone()).with_default_components(vec![
-                SignatureComponent::Method,
-                SignatureComponent::Path,
-                SignatureComponent::Authority,
-                SignatureComponent::Header("content-type".to_string()),
-            ]);
+            let signer = HttpSigner::new(keypair.clone())
+                .with_key_id("did:sage:ethereum:0xabc")
+                .with_default_components(vec![
+                    SignatureComponent::Method,
+                    SignatureComponent::TargetUri,
+                    SignatureComponent::Authority,
+                    SignatureComponent::Header("content-type".to_string()),
+                ]);
 
             signer.sign_request(request, None).unwrap()
         });

@@ -95,7 +95,6 @@ fn params_of(v: &serde_json::Value) -> sage_crypto_core::rfc9421::SignatureParam
         created: Some(v["created"].as_i64().unwrap()),
         expires: None,
         nonce: Some(str_field(v, "nonce").to_string()),
-        tag: None,
     }
 }
 

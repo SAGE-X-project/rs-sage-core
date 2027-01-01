@@ -9,6 +9,33 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Reason {
+    /// The message or a part of it is over its size limit.
+    TooLarge,
+    /// A field cannot be read.
+    Malformed,
+    /// A value is not in the one form that is accepted.
+    NonCanonical,
+    /// A field line, a label or a parameter is repeated.
+    Duplicate,
+    /// The signature has a parameter that is not defined.
+    UnknownMember,
+    /// `keyid` is not a `did:sage` DID with an optional `#key-<n>`.
+    Identifier,
+    /// The parameters of the signature are not the ones of the profile.
+    Parameters,
+    /// The covered components are not the ones of the profile.
+    Coverage,
+    /// `alg` is unknown or is not the algorithm of the key.
+    Algorithm,
+    /// `X-SAGE-DID` does not name the signer.
+    HeaderMismatch,
+    /// The request that a response answers is not signed. This is a fault of
+    /// the caller, not of the responder.
+    UnsignedRequest,
+    /// The signed text cannot be rebuilt from the message.
+    Canonicalize,
+    /// `Content-Digest` is missing or does not match the body.
+    Digest,
     /// The DID did not resolve to a usable record.
     Resolution,
     /// The record was read too long ago, or its date is in the future.
@@ -23,6 +50,19 @@ impl Reason {
     /// The code of the reason.
     pub fn as_str(self) -> &'static str {
         match self {
+            Reason::TooLarge => "too_large",
+            Reason::Malformed => "malformed",
+            Reason::NonCanonical => "non_canonical",
+            Reason::Duplicate => "duplicate",
+            Reason::UnknownMember => "unknown_member",
+            Reason::Identifier => "identifier",
+            Reason::Parameters => "parameters",
+            Reason::Coverage => "coverage",
+            Reason::Algorithm => "algorithm",
+            Reason::HeaderMismatch => "header_mismatch",
+            Reason::UnsignedRequest => "unsigned_request",
+            Reason::Canonicalize => "canonicalize",
+            Reason::Digest => "digest",
             Reason::Resolution => "resolution",
             Reason::ResolutionStale => "resolution_stale",
             Reason::Inactive => "inactive",
@@ -79,12 +119,7 @@ mod tests {
 
     #[test]
     fn the_message_does_not_depend_on_the_reason() {
-        for reason in [
-            Reason::Resolution,
-            Reason::ResolutionStale,
-            Reason::Inactive,
-            Reason::KeyNotEligible,
-        ] {
+        for reason in [Reason::TooLarge, Reason::Resolution, Reason::Digest] {
             let rejection = Rejection::new(reason, "a detail");
             assert_eq!(rejection.to_string(), "authentication failed");
             assert_eq!(Error::from(rejection).to_string(), "authentication failed");

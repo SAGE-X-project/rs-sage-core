@@ -48,6 +48,10 @@
   implements; the crate has no chain client.
 - `Rejection`, an error whose text is always `authentication failed`. Its
   `reason()` and `detail()` are for the local log.
+- `rfc9421::ReceivedSignature` reads the signature of a message without
+  verifying it: the label, the covered components and the parameters.
+- `rfc9421::external_uri` joins the configured external origin of a service and
+  the path of a received request.
 - `jcs::SignedObject` reads received signed JSON by the rules of sage-spec
   0.9.0-draft.1.1, 02 §2: at most 64 KiB, 16 levels and 256 members or
   elements, no numbers, and no member names that differ only in case. It gives
@@ -80,6 +84,23 @@
   use `did::KeyRef`.
 - `VerifyOptions::expected_did` is compared in canonical form, so that
   `did:sage:eth:…` also names `did:sage:ethereum:…`.
+- `Signature-Input`, `Signature` and `Content-Digest` are read by sage-spec
+  0.9.0-draft.1.1, 03 §1 and §2: one label, unless the caller names one, each
+  value in its one serialisation, one line for each of these fields and for
+  `X-SAGE-DID`, and the size limits of the specification.
+- The covered components and parameters of 03 §3 and §4 are always required. A
+  request needs `keyid`, `created`, a `nonce` of 16 to 64 letters, digits, `-`
+  and `_`, `@method`, `@target-uri`, `@authority` and, with a body,
+  `content-digest`. A response covers `@status` and, with `;req`, `@method`,
+  `@target-uri`, `@authority`, `signature` and the `content-digest` that the
+  request carried.
+- The URI of a request must be absolute, and its authority lower-case and
+  without the default port. The `Host` field is no longer read. A server builds
+  the URI from its configured origin with `rfc9421::external_uri`.
+- `HttpSigner`, `sage_http_signer_*` and `WasmHttpSigner` sign only what such a
+  verifier accepts and return an error for the rest. Set a `did:sage` DID with
+  `with_key_id` before you sign; give `sign_response` the signed request. A
+  message that has a signature is not signed again.
 - HTTP message signatures, in Rust, C and WebAssembly:
   - An absent body counts as an empty one. A message that covers the
     `Content-Digest` of a body that is not empty is refused when the caller
@@ -101,6 +122,19 @@
   returned the zero value. SAGE 0.10.0 requires rejecting it; the 0.10.0
   handshake derivation already did, and the Go core's `crypto/ecdh` path
   already returns an error for such keys.
+
+### Removed
+- `SignatureComponent::{RequestTarget, Path, QueryParam}` and
+  `SignatureParams::tag`. Cover `@target-uri` instead of the components; the
+  profile has no `tag`.
+- `SignatureParams::{parse, key_id_did}`,
+  `rfc9421::{parse_signature_input_value, parse_signature_input,
+  parse_signature_header, SignatureInputMember}` and the modules
+  `rfc9421::dictionary` and `rfc9421::canonicalize`. Use
+  `rfc9421::ReceivedSignature` to read a signature, `did::KeyRef` for a
+  `keyid`, and `HttpSigner::signature_base` to see the signed text.
+- `VerifyOptions::{required_components, require_content_digest, require_nonce,
+  require_request_binding}`: these checks are always made.
 
 ### Fixed
 - Signing and verifying HTTP messages works in WebAssembly: the time comes

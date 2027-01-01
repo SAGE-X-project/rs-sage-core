@@ -175,10 +175,9 @@ fn test_max_size_limits() {
         created: Some(i64::MAX),
         expires: Some(i64::MIN),
         nonce: Some("n".repeat(1000)),
-        tag: Some("t".repeat(1000)),
     };
 
     // Should be able to format without panic
     let formatted = params.to_string();
-    assert!(formatted.len() > 4000); // Should be quite long
+    assert!(formatted.len() > 3000); // Should be quite long
 }

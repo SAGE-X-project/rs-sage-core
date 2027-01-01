@@ -169,10 +169,10 @@ fn test_http_signature_replay_protection() {
 
     // Create two signers with different keypairs to ensure different signatures
     let keypair1 = KeyPair::generate(KeyType::Ed25519).unwrap();
-    let signer1 = HttpSigner::new(keypair1);
+    let signer1 = HttpSigner::new(keypair1).with_key_id("did:sage:ethereum:0xa");
 
     let keypair2 = KeyPair::generate(KeyType::Ed25519).unwrap();
-    let signer2 = HttpSigner::new(keypair2);
+    let signer2 = HttpSigner::new(keypair2).with_key_id("did:sage:ethereum:0xb");
 
     let request1 = http::Request::builder()
         .method("POST")

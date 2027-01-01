@@ -75,7 +75,7 @@ fn test_key_export_formats() {
 #[test]
 fn test_http_message_signing() {
     let keypair = KeyPair::generate(KeyType::Ed25519).unwrap();
-    let signer = HttpSigner::new(keypair.clone());
+    let signer = HttpSigner::new(keypair.clone()).with_key_id("did:sage:ethereum:0xabc");
 
     // Create a test request
     let request = Request::builder()
@@ -100,7 +100,7 @@ fn test_http_message_signing() {
 #[test]
 fn test_http_response_signing() {
     let keypair = KeyPair::generate(KeyType::Secp256k1).unwrap();
-    let signer = HttpSigner::new(keypair.clone());
+    let signer = HttpSigner::new(keypair.clone()).with_key_id("did:sage:ethereum:0xabc");
 
     // Create a test response
     let response = Response::builder()
@@ -115,6 +115,7 @@ fn test_http_response_signing() {
         .uri("https://example.com/")
         .body(())
         .unwrap();
+    let bound_request = signer.sign_request(bound_request, None).unwrap();
     let signed_response = signer
         .sign_response(response, &bound_request, None)
         .unwrap();
@@ -138,7 +139,7 @@ fn test_http_response_signing() {
 #[test]
 fn test_signature_expiration() {
     let keypair = KeyPair::generate(KeyType::Ed25519).unwrap();
-    let signer = HttpSigner::new(keypair.clone());
+    let signer = HttpSigner::new(keypair.clone()).with_key_id("did:sage:ethereum:0xabc");
 
     // Create and sign a request
     let request = Request::builder()

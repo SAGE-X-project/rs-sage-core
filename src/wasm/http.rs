@@ -331,7 +331,8 @@ mod tests {
     #[test]
     fn a_body_must_match_its_covered_digest() {
         let kp = WasmKeyPair::generate_ed25519().unwrap();
-        let signer = WasmHttpSigner::new(&kp);
+        let mut signer = WasmHttpSigner::new(&kp);
+        signer.set_key_id("did:sage:ethereum:0x1234");
         let verifier = WasmHttpVerifier::new(&kp.get_public_key());
         let (url, json) = (
             "https://example.com/api",
@@ -369,7 +370,8 @@ mod tests {
     #[test]
     fn response_round_trip_binds_request() {
         let kp = WasmKeyPair::generate_secp256k1().unwrap();
-        let signer = WasmHttpSigner::new(&kp);
+        let mut signer = WasmHttpSigner::new(&kp);
+        signer.set_key_id("did:sage:ethereum:0x1234");
         let req_headers = r#"{"signature-input":"sig1=(\"@method\");created=1;keyid=\"k\"","signature":"sig1=:AA==:"}"#;
         let added = signer
             .sign_response(

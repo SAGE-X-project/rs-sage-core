@@ -5,14 +5,10 @@ use crate::clock;
 use crate::crypto::{PublicKey, Signature, Verifier as CryptoVerifier};
 use crate::did::Did;
 use crate::error::{Error, Result};
-use crate::rfc9421::canonicalize::{
-    build_signature_base, canonicalize_request, canonicalize_response, verify_content_digest,
-};
-use crate::rfc9421::dictionary::{
-    parse_signature_header, parse_signature_input, SignatureInputMember,
-};
+use crate::rfc9421::base::{request_base, response_base, RequestParts, ResponseParts};
+use crate::rfc9421::digest::check_body;
 use crate::rfc9421::replay::{MemoryReplayGuard, ReplayGuard};
-use crate::rfc9421::{algorithm_for, SignatureComponent, SignatureParams};
+use crate::rfc9421::{algorithm_for, ReceivedSignature, SignatureParams};
 use http::{HeaderMap, Request, Response};
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,12 +26,6 @@ pub struct VerifyOptions {
     pub max_age: Option<Duration>,
     /// How far in the future `created` may be.
     pub max_clock_skew: Duration,
-    /// Components that must be covered (identifiers such as `"@method"`).
-    pub required_components: Vec<SignatureComponent>,
-    /// Require `content-digest` to be covered when the message has a body.
-    pub require_content_digest: bool,
-    /// Require a `nonce` parameter.
-    pub require_nonce: bool,
     /// Skip the replay check even when a guard is configured.
     pub disable_replay_check: bool,
     /// The DID the `keyid` must carry (`did` or `did#fragment`), compared in
@@ -45,8 +35,6 @@ pub struct VerifyOptions {
     pub expected_key_id: Option<String>,
     /// `@authority` must be covered and equal one of these.
     pub expected_authorities: Vec<String>,
-    /// Responses must cover at least one `;req` component.
-    pub require_request_binding: bool,
 }
 
 impl Default for VerifyOptions {
@@ -55,44 +43,25 @@ impl Default for VerifyOptions {
             label: None,
             max_age: Some(DEFAULT_MAX_AGE),
             max_clock_skew: DEFAULT_MAX_AGE,
-            required_components: Vec::new(),
-            require_content_digest: false,
-            require_nonce: false,
             disable_replay_check: false,
             expected_did: None,
             expected_key_id: None,
             expected_authorities: Vec::new(),
-            require_request_binding: false,
         }
     }
 }
 
 impl VerifyOptions {
-    /// Strict request policy: `@method`, `@target-uri`, `@authority`
-    /// covered, `content-digest` covered when there is a body, nonce
-    /// required.
+    /// The same as the default: the components and parameters of sage-spec
+    /// `03-rfc9421.md` §3 are always required.
     pub fn strict_request() -> Self {
-        Self {
-            required_components: vec![
-                SignatureComponent::Method,
-                SignatureComponent::TargetUri,
-                SignatureComponent::Authority,
-            ],
-            require_content_digest: true,
-            require_nonce: true,
-            ..Default::default()
-        }
+        Self::default()
     }
 
-    /// Strict response policy: `@status` covered, `content-digest` covered
-    /// when there is a body, bound to the request.
+    /// The same as the default: the components and parameters of sage-spec
+    /// `03-rfc9421.md` §4 are always required.
     pub fn strict_response() -> Self {
-        Self {
-            required_components: vec![SignatureComponent::Status],
-            require_content_digest: true,
-            require_request_binding: true,
-            ..Default::default()
-        }
+        Self::default()
     }
 
     /// Bind the signer's DID.
@@ -153,39 +122,16 @@ impl HttpVerifier {
         body: Option<&[u8]>,
         opts: &VerifyOptions,
     ) -> Result<()> {
-        let (label, member, signature) =
-            select(request.headers(), opts, self.public_key.key_type())?;
-        if member.components.iter().any(SignatureComponent::is_req) {
-            return Err(Error::Verification(
-                "the req parameter is only valid in response signatures".into(),
-            ));
-        }
-        check_policy(&member, body, opts)?;
-        check_params(&member.params, opts, &self.public_key)?;
-        check_sage_did(request.headers(), &member.params)?;
+        let parts = RequestParts::new(request, body.unwrap_or_default());
+        let signature = ReceivedSignature::parse(parts.headers, opts.label.as_deref())?;
+        let base = request_base(&signature, &parts)?;
         if !opts.expected_authorities.is_empty() {
-            let covered = member.components.contains(&SignatureComponent::Authority);
-            let authority = request
-                .uri()
-                .authority()
-                .map(|a| a.to_string().to_lowercase())
-                .unwrap_or_default();
-            if !covered
-                || !opts
-                    .expected_authorities
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case(&authority))
-            {
-                return Err(Error::Verification(
-                    "authority is not covered or not expected".into(),
-                ));
+            let authority = request.uri().authority().map(|a| a.as_str());
+            if !authority.is_some_and(|a| opts.expected_authorities.iter().any(|e| e == a)) {
+                return Err(Error::Verification("authority is not expected".into()));
             }
         }
-        let values = canonicalize_request(request, &member.components)?;
-        let base = build_signature_base(&values, &member.raw);
-        self.public_key.verify(base.as_bytes(), &signature)?;
-        check_body_digest(request.headers(), &member, body)?;
-        self.check_replay(&label, &member.params, opts)
+        self.verify(&signature, &base, parts.headers, parts.body, opts)
     }
 
     /// Verify a response bound to its request. A covered `Content-Digest` must
@@ -197,30 +143,36 @@ impl HttpVerifier {
         body: Option<&[u8]>,
         opts: &VerifyOptions,
     ) -> Result<()> {
-        let (label, member, signature) =
-            select(response.headers(), opts, self.public_key.key_type())?;
-        if opts.require_request_binding && !member.components.iter().any(SignatureComponent::is_req)
-        {
-            return Err(Error::Verification(
-                "response signature is not bound to the request".into(),
-            ));
-        }
-        check_policy(&member, body, opts)?;
-        check_params(&member.params, opts, &self.public_key)?;
-        check_sage_did(response.headers(), &member.params)?;
-        let values = canonicalize_response(response, Some(request), &member.components)?;
-        let base = build_signature_base(&values, &member.raw);
-        self.public_key.verify(base.as_bytes(), &signature)?;
-        check_body_digest(response.headers(), &member, body)?;
-        self.check_replay(&label, &member.params, opts)
+        let parts = ResponseParts::new(response, body.unwrap_or_default());
+        let signature = ReceivedSignature::parse(parts.headers, opts.label.as_deref())?;
+        let base = response_base(&signature, &parts, &RequestParts::new(request, &[]))?;
+        self.verify(&signature, &base, parts.headers, parts.body, opts)
     }
 
-    fn check_replay(
+    fn verify(
         &self,
-        _label: &str,
-        params: &SignatureParams,
+        signature: &ReceivedSignature,
+        base: &str,
+        headers: &HeaderMap,
+        body: &[u8],
         opts: &VerifyOptions,
     ) -> Result<()> {
+        let signer = signature.signer(headers)?;
+        if let Some(did) = &opts.expected_did {
+            if Did::parse(did)? != *signer.did() {
+                return Err(Error::Verification(
+                    "keyid does not carry the expected DID".into(),
+                ));
+            }
+        }
+        check_params(signature.params(), opts, &self.public_key)?;
+        let bytes = Signature::from_bytes(self.public_key.key_type(), signature.signature())?;
+        self.public_key.verify(base.as_bytes(), &bytes)?;
+        check_body(headers, body)?;
+        self.check_replay(signature.params(), opts)
+    }
+
+    fn check_replay(&self, params: &SignatureParams, opts: &VerifyOptions) -> Result<()> {
         if opts.disable_replay_check {
             return Ok(());
         }
@@ -232,125 +184,6 @@ impl HttpVerifier {
         }
         Ok(())
     }
-}
-
-fn select(
-    headers: &HeaderMap,
-    opts: &VerifyOptions,
-    key_type: crate::crypto::KeyType,
-) -> Result<(String, SignatureInputMember, Signature)> {
-    let sig_input = headers
-        .get("signature-input")
-        .ok_or_else(|| Error::InvalidInput("missing signature-input header".into()))?
-        .to_str()
-        .map_err(|_| Error::InvalidInput("invalid signature-input header".into()))?;
-    let sig_header = headers
-        .get("signature")
-        .ok_or_else(|| Error::InvalidInput("missing signature header".into()))?
-        .to_str()
-        .map_err(|_| Error::InvalidInput("invalid signature header".into()))?;
-    let inputs = parse_signature_input(sig_input)?;
-    let signatures = parse_signature_header(sig_header)?;
-    let label = match &opts.label {
-        Some(l) => l.clone(),
-        None => inputs.keys().next().cloned().unwrap(),
-    };
-    let member = inputs
-        .get(&label)
-        .cloned()
-        .ok_or_else(|| Error::InvalidInput(format!("signature {label} not in Signature-Input")))?;
-    let bytes = signatures
-        .get(&label)
-        .ok_or_else(|| Error::InvalidInput(format!("signature {label} not in Signature")))?;
-    Ok((label, member, Signature::from_bytes(key_type, bytes)?))
-}
-
-fn check_policy(
-    member: &SignatureInputMember,
-    body: Option<&[u8]>,
-    opts: &VerifyOptions,
-) -> Result<()> {
-    for required in &opts.required_components {
-        if !member
-            .components
-            .iter()
-            .any(|c| c.name() == required.name())
-        {
-            return Err(Error::Verification(format!(
-                "required component {} is not covered",
-                required.identifier()
-            )));
-        }
-    }
-    if opts.require_content_digest
-        && body.is_some_and(|b| !b.is_empty())
-        && !covers_content_digest(member)
-    {
-        return Err(Error::Verification("content-digest is not covered".into()));
-    }
-    if opts.require_nonce && member.params.nonce.as_deref().unwrap_or("").is_empty() {
-        return Err(Error::Verification("nonce is required".into()));
-    }
-    Ok(())
-}
-
-/// The value of a field that may occur at most once. A second line, and a
-/// value that is not visible ASCII, are errors.
-fn single_field<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {
-    let mut lines = headers.get_all(name).iter();
-    let Some(value) = lines.next() else {
-        return Ok(None);
-    };
-    if lines.next().is_some() {
-        return Err(Error::Verification(format!("{name} occurs twice")));
-    }
-    value
-        .to_str()
-        .map(Some)
-        .map_err(|_| Error::Verification(format!("{name} is not visible ASCII")))
-}
-
-/// `X-SAGE-DID`, when the message carries it, must name the DID of `keyid`.
-fn check_sage_did(headers: &HeaderMap, params: &SignatureParams) -> Result<()> {
-    let Some(did) = single_field(headers, "x-sage-did")? else {
-        return Ok(());
-    };
-    if !params
-        .key_id_did()
-        .is_some_and(|signer| same_did(signer, did))
-    {
-        return Err(Error::Verification(
-            "X-SAGE-DID does not match keyid".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Whether two DIDs are equal in canonical form (`06-did-sage.md` §2): the
-/// chain name may be an alias or in another case, the identifier is exact.
-fn same_did(a: &str, b: &str) -> bool {
-    a == b || matches!((Did::parse(a), Did::parse(b)), (Ok(a), Ok(b)) if a == b)
-}
-
-fn covers_content_digest(member: &SignatureInputMember) -> bool {
-    member
-        .components
-        .contains(&SignatureComponent::Header("content-digest".into()))
-}
-
-/// A covered `Content-Digest` must match the body, and an absent body counts
-/// as an empty one.
-fn check_body_digest(
-    headers: &HeaderMap,
-    member: &SignatureInputMember,
-    body: Option<&[u8]>,
-) -> Result<()> {
-    if !covers_content_digest(member) {
-        return Ok(());
-    }
-    let header = single_field(headers, "content-digest")?
-        .ok_or_else(|| Error::Verification("content-digest header missing".into()))?;
-    verify_content_digest(header, body.unwrap_or_default())
 }
 
 /// The times of a signature against `now` (Unix seconds). `created` is
@@ -391,16 +224,6 @@ fn check_params(
     if let Some(expected) = &opts.expected_key_id {
         if params.key_id.as_deref() != Some(expected.as_str()) {
             return Err(Error::Verification("keyid mismatch".into()));
-        }
-    }
-    if let Some(did) = &opts.expected_did {
-        if !params
-            .key_id_did()
-            .is_some_and(|signer| same_did(signer, did))
-        {
-            return Err(Error::Verification(
-                "keyid does not carry the expected DID".into(),
-            ));
         }
     }
     Ok(())
@@ -482,7 +305,7 @@ mod tests {
         let a = KeyPair::generate(KeyType::Ed25519).unwrap();
         let b = KeyPair::generate(KeyType::Ed25519).unwrap();
         let req = HttpSigner::new(a.clone())
-            .with_key_id("did:sage:ethereum:0xaaa")
+            .with_key_id("did:sage:ethereum:0xabc")
             .sign_request(request(), Some(b"{}"))
             .unwrap();
         let resp = Response::builder()
@@ -550,37 +373,5 @@ mod tests {
             );
         }
         assert!(check_times(&SignatureParams::default(), &opts, now).is_err());
-    }
-
-    #[test]
-    fn rejects_missing_nonce_and_wrong_alg() {
-        let kp = KeyPair::generate(KeyType::Ed25519).unwrap();
-        let signer = HttpSigner::new(kp.clone());
-        let params = SignatureParams {
-            key_id: Some("did:sage:ethereum:0xabc".into()),
-            alg: Some("es256k".into()),
-            created: Some(1_788_609_600),
-            ..Default::default()
-        };
-        let signed = signer
-            .sign_request_with(
-                request(),
-                Some(b"{}"),
-                &crate::rfc9421::default_request_components(),
-                &params,
-            )
-            .unwrap();
-        let verifier = HttpVerifier::new(kp.public_key().clone());
-        let lenient = VerifyOptions::default().without_age_check();
-        assert!(verifier
-            .verify_request_with(&signed, Some(b"{}"), &lenient)
-            .is_err()); // alg mismatch
-        assert!(verifier
-            .verify_request_with(
-                &signed,
-                Some(b"{}"),
-                &VerifyOptions::strict_request().without_age_check()
-            )
-            .is_err()); // nonce missing
     }
 }

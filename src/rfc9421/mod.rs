@@ -3,22 +3,24 @@
 //! `keyid` carrying the agent DID, nonce replay protection and the SAGE
 //! algorithm identifiers.
 
-pub mod canonicalize;
+mod base;
 pub mod components;
-pub mod dictionary;
+mod digest;
+mod fields;
+mod received;
 pub mod replay;
 pub mod signer;
+mod target;
 pub mod verifier;
 
-pub use canonicalize::{content_digest, verify_content_digest};
-pub use components::{
-    format_signature_input, parse_signature_input_value, SignatureComponent, SignatureParams,
-};
-pub use dictionary::{parse_signature_header, parse_signature_input, SignatureInputMember};
+pub use components::{format_signature_input, SignatureComponent, SignatureParams};
+pub use digest::{content_digest, verify_content_digest};
+pub use received::ReceivedSignature;
 pub use replay::{MemoryReplayGuard, ReplayGuard};
 pub use signer::{
     algorithm_for, default_request_components, default_response_components, HttpSigner,
 };
+pub use target::external_uri;
 pub use verifier::{HttpVerifier, VerifyOptions, DEFAULT_MAX_AGE};
 
 /// Signature algorithm identifiers for RFC 9421 (sage-spec `01-crypto.md` §3)
