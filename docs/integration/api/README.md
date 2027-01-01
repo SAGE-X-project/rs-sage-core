@@ -62,7 +62,7 @@ let keypair = KeyPair::generate(KeyType::Ed25519)?;
 ```c
 // C
 SageSignature* signature;
-sage_keypair_sign_string(keypair, "Hello, World!", &signature);
+sage_sign(keypair, (const uint8_t*)"Hello, World!", 13, &signature);
 ```
 
 ```javascript
@@ -72,7 +72,7 @@ const signature = keyPair.signString("Hello, World!");
 
 ```rust
 // Rust
-let signature = keypair.sign_string("Hello, World!")?;
+let signature = keypair.sign(b"Hello, World!")?;
 ```
 
 ### HTTP Signatures
@@ -96,6 +96,7 @@ SageResult result = sage_http_check_request(guard, &request, &check, &record);
 // JavaScript (headers are a JSON array of [name, value] pairs)
 const signer = new WasmHttpSigner(keyPair);
 signer.setKeyId("did:sage:ethereum:0x...");
+// `body` is a Uint8Array; call free() on each object when you no longer use it
 const request = new WasmHttpRequest("POST", url, JSON.stringify(headers), body);
 const added = JSON.parse(signer.signRequest(request));
 
@@ -119,7 +120,7 @@ All APIs provide consistent error handling:
 ```c
 SageResult result = sage_keypair_generate(SAGE_KEY_TYPE_ED25519, &keypair);
 if (result != SAGE_SUCCESS) {
-    const char* error = sage_get_last_error();
+    const char* error = sage_last_error();
     // Handle error
 }
 ```

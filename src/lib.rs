@@ -39,6 +39,11 @@ pub mod ffi;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
+/// The Rust examples of the README.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 // Re-export main types
 pub use clock::{Clock, SystemClock};
 pub use crypto::{KeyPair, KeyType, PrivateKey, PublicKey, Signature};

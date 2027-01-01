@@ -78,16 +78,35 @@ through C and, in Node, through WebAssembly.
 - `HttpSigner` signs only what such a verifier accepts and returns an error for
   the rest. Set the DID with `with_key_id` before you sign.
   `sign_request(request, body)` takes the body, and `sign_response(response,
-  &request, body)` the signed request and the body. The request gives its body as
-  bytes, such as `Vec<u8>` or `&[u8]`; a request that has a body but no
-  `Content-Digest` is an error, here and in `verify_response`.
+  &request, body)` the signed request and the body. A body over 16 MiB is an
+  error.
+- The request that a response answers keeps the rules for requests, in
+  `sign_response` and in `verify_response`: it has `Signature` and
+  `Signature-Input`, one line for each of them, `Content-Digest` and `X-SAGE-DID`,
+  and its body is the one of its `Content-Digest`. It gives its body as bytes,
+  such as `Vec<u8>` or `&[u8]`. Its signature is not verified there: a server
+  calls `verify_request` first.
 - The value of `alg` for secp256k1 is `es256k`.
 - C: `sage_http_signer_sign_request` returns an error until
   `sage_http_signer_set_key_id` has set the DID.
 - WebAssembly: `WasmHttpSigner.signRequest` and `signResponse` sign a
   `WasmHttpRequest` and a `WasmHttpResponse`, and `setKeyId` sets the DID. Headers
   are a JSON array of `[name, value]` pairs.
-- C: a NULL buffer with a length that is not 0 is an error.
+- C: a NULL buffer with a length that is not 0 is an error, and one with the
+  length 0 is empty, also as the message of `sage_sign` and `sage_verify_with_*`.
+
+### Changed: C and WebAssembly
+- WebAssembly: an argument that is bytes is a `Uint8Array`, which a Node `Buffer`
+  is as well. Every other value throws an error; write `new Uint8Array(buffer)`
+  for an `ArrayBuffer`, and `Uint8Array.from(numbers)` for an array of numbers.
+  The text of `signString`, `verifyString`, `sha256String` and `jcsCanonicalize`
+  is a string without lone surrogates. `contentDigest`, `sha256`, `sha256String`,
+  `bytesToHex`, `verify` and `verifyString` can throw.
+- C: every function that returns an error sets the text of `sage_last_error`.
+- C: `sage_keypair_import_format` and `sage_public_key_import_format` read
+  `SageKeyFormat::Raw` and return `Unsupported` for the other formats, as
+  `sage_keypair_from_pem` and `sage_public_key_from_pem` do. The `_import` functions read
+  the same raw bytes.
 
 ### Removed
 - The `core` module with `Message`, `MessageBuilder`, `VerificationService`,
@@ -145,9 +164,10 @@ through C and, in Node, through WebAssembly.
   `jcs::SignedObject` reads received signed JSON by 02 §2: at most 64 KiB, 16
   levels of nesting and 256 members or elements, no numbers, and no member names
   that differ only in case. The module reads at most 128 levels of nesting.
-- `PublicKey::ethereum_address`, `Signature::from_bytes`, the JWK export of
-  secp256k1 keys and `KeyFormat::Der`, which gives a public key as
-  SubjectPublicKeyInfo and an Ed25519 or P-256 private key as PKCS#8.
+- `PublicKey::ethereum_address`, `Signature::from_bytes` and `KeyFormat::Der`,
+  which gives a public key as SubjectPublicKeyInfo and an Ed25519 or P-256
+  private key as PKCS#8. Ed25519 and P-256 keys have an export as JWK; that of a
+  secp256k1 key returns `Error::Unsupported`.
 - The header `include/sage_crypto.h` is part of the repository.
 - C: `sage_http_check_request` and `sage_http_check_response` verify HTTP
   messages with the registry record of the signer, which the host passes as JSON
@@ -158,8 +178,9 @@ through C and, in Node, through WebAssembly.
   agent card, `sage_record_evaluate` gives the keys of an agent,
   `sage_jcs_canonicalize_signed` the canonical bytes of received signed JSON and
   `sage_did_canonical` the canonical form of a DID. No argument has a default:
-  one that is missing or out of range gives `InvalidInput`. Of a refusal,
-  `sage_last_error` has the reason for the local log.
+  one that is missing or out of range gives `InvalidInput`. What a peer sent
+  gives `VerificationFailed`, and `sage_last_error` has the reason for the local
+  log. The canonical form of a DID has at most 261 bytes.
 - C: `sage_http_signer_sign_response`, `sage_http_signer_set_key_id`,
   `sage_jcs_canonicalize`, `sage_did_validate`, `sage_key_pop_generate`,
   `sage_key_pop_verify` and the `sage_session_*` functions.
@@ -168,8 +189,10 @@ through C and, in Node, through WebAssembly.
   `evaluateRecord` and `jcsCanonicalizeSigned`, with the classes
   `WasmReplayGuard`, `WasmHttpCheck`, `WasmRecord`, `WasmHttpRequest`,
   `WasmHttpResponse` and `WasmAgent`, for the same checks as in C. An error of a
-  refusal has the members `reason` and `detail` for the local log. Also
-  `jcsCanonicalize`, `parseDid` and `WasmSession`.
+  refusal has the members `reason` and `detail` for the local log.
+  `verifyAgentCard` and `jcsCanonicalizeSigned` take the bytes of the JSON as
+  received. Also `jcsCanonicalize`, `parseDid` and `WasmSession`. Call `free()` on
+  every object that you no longer use.
 - Modules for SAGE 0.10.0: `execution010`, `guard010`, `registry010`,
   `didsource010` and the items of `did`, `hpke` and `session` whose names end in
   `010`. Each module has a README or a document in `docs/` with its scope.

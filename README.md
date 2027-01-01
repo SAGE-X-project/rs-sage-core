@@ -38,9 +38,8 @@ Core cryptographic library for SAGE (Secure Agent Guarantee Engine) written in R
 
 
 - **Key Formats & Serialization**
-  - JWK (JSON Web Key) import/export
-  - PEM/DER format support
-  - Raw byte key handling
+  - Import of keys from raw bytes
+  - Export as raw bytes, PEM (raw bytes in PEM armor), DER (SubjectPublicKeyInfo and PKCS#8) and, except for secp256k1, JWK. The crate does not read these formats
   - Secure key storage utilities
 
 - **Multi-platform Support**
@@ -59,48 +58,78 @@ Core cryptographic library for SAGE (Secure Agent Guarantee Engine) written in R
 ### Rust
 
 ```rust
-use sage_crypto_core::{KeyPair, KeyType};
-use sage_crypto_core::crypto::Signer;
-
-// Generate a new key pair
-let keypair = KeyPair::generate(KeyType::Ed25519)?;
-
-// Sign a message
-let message = b"Hello, SAGE!";
-let signature = keypair.sign(message)?;
-
-// Verify signature
-let is_valid = keypair.verify(message, &signature)?;
-
-// Export keys in different formats
+use sage_crypto_core::crypto::{Signer, Verifier};
 use sage_crypto_core::formats::{KeyExporter, KeyFormat};
-let jwk = keypair.public_key().export(KeyFormat::Jwk)?;
-let pem = keypair.public_key().to_pem()?;
+use sage_crypto_core::{KeyPair, KeyType};
 
-// HTTP Message Signatures (RFC 9421)
+fn main() -> sage_crypto_core::Result<()> {
+    // Generate a new key pair
+    let keypair = KeyPair::generate(KeyType::Ed25519)?;
+
+    // Sign a message
+    let message = b"Hello, SAGE!";
+    let signature = keypair.sign(message)?;
+
+    // Verify the signature: an error when it does not verify
+    keypair.verify(message, &signature)?;
+    assert!(keypair.verify(b"Hello!", &signature).is_err());
+
+    // Export the public key in different formats
+    let jwk = keypair.public_key().export(KeyFormat::Jwk)?;
+    let pem = keypair.public_key().to_pem()?;
+    println!("{}\n{pem}", String::from_utf8_lossy(&jwk));
+    Ok(())
+}
+```
+
+HTTP message signatures (RFC 9421):
+
+```rust
+use http::{Request, StatusCode};
+use sage_crypto_core::did::RecordResolver;
 use sage_crypto_core::rfc9421::{external_uri, Expect, HttpSigner, HttpVerifier, VerifierSettings};
+use sage_crypto_core::{KeyPair, Result};
+use std::sync::Arc;
 
-let signer = HttpSigner::new(keypair).with_key_id("did:sage:ethereum:0x…#key-1");
-let mut request = signer.sign_request(request, Some(body))?;
+/// A client signs its request.
+fn sign(keypair: KeyPair, request: Request<Vec<u8>>) -> Result<Request<Vec<u8>>> {
+    let signer = HttpSigner::new(keypair).with_key_id("did:sage:ethereum:0xabc#key-1");
+    let body = request.body().clone();
+    signer.sign_request(request, Some(&body))
+}
 
-// `registry` implements `did::RecordResolver`. Make one verifier when the process
-// starts and keep it: it remembers the nonces, and refuses requests that were
-// created before it (plus the clock skew).
-let settings = VerifierSettings {
-    authorities: vec!["agent-b.example".into()],
-    ..VerifierSettings::default()
-};
-let verifier = HttpVerifier::new(registry, settings)?;
-*request.uri_mut() = external_uri("https://agent-b.example", request.uri())?;
-match verifier.verify_request(&request, body, &Expect::default()) {
-    Ok(verified) => println!("signed by {}", verified.signer()),
-    // Answer 401 and "authentication failed" in every case.
-    Err(refused) => eprintln!("{}: {}", refused.reason(), refused.detail()),
+/// A server makes one verifier when the process starts and keeps it: it remembers
+/// the nonces, and refuses requests that were created before it (plus the clock
+/// skew). `registry` reads the record of an agent.
+fn verifier(registry: Arc<dyn RecordResolver>) -> Result<HttpVerifier> {
+    let settings = VerifierSettings {
+        authorities: vec!["agent-b.example".into()],
+        ..VerifierSettings::default()
+    };
+    HttpVerifier::new(registry, settings)
+}
+
+/// For every request, with the whole body as received.
+fn verify(verifier: &HttpVerifier, mut request: Request<Vec<u8>>) -> Result<StatusCode> {
+    *request.uri_mut() = external_uri("https://agent-b.example", request.uri())?;
+    match verifier.verify_request(&request, request.body(), &Expect::default()) {
+        Ok(verified) => {
+            println!("signed by {}", verified.signer());
+            Ok(StatusCode::OK)
+        }
+        // The body of the answer is "authentication failed" in every case.
+        Err(refused) => {
+            eprintln!("{}: {}", refused.reason(), refused.detail());
+            Ok(StatusCode::UNAUTHORIZED)
+        }
+    }
 }
 ```
 
 A client calls `verify_response(&response, body, &request, &responder, &expect)`,
-where `responder` is the DID that it sent the request to. The replay store of
+where `responder` is the DID that it sent the request to. A server verifies the
+request before it signs the response with `sign_response(response, &request,
+body)`. The replay store of
 `HttpVerifier::new` holds 16,384 nonces of one signer and 131,072 in all for 600
 seconds each, which allows about 27 and 218 requests per second; a busier service
 uses `MemoryReplayGuard::with_limits`.
@@ -164,7 +193,20 @@ const hash = sha256(message);
 const randomId = generateRandomHex(16);
 const hexString = bytesToHex(message);
 const bytes = hexToBytes("48656c6c6f");
+
+// Give the memory of the objects back
+signature.free();
+keypair.free();
 ```
+
+Bytes are always a `Uint8Array` (a Node `Buffer` is one). An `ArrayBuffer`, a
+`Blob` or an array of numbers throws an error: write `new Uint8Array(buffer)`.
+
+Every object of the package holds memory of the WebAssembly module until you call
+`free()`, also one that a function returns and the error that it throws. No
+function frees its arguments. Call `free()` in a `finally` block for what you make
+for one message, and keep what you use again, such as a signer or the replay
+guard. Do not use an object after `free()`.
 
 ### Verifying messages and agent cards from C and WebAssembly
 
@@ -190,27 +232,51 @@ const now = () => Date.now() / 1000;
 const guard = new sage.WasmReplayGuard(now(), 16384, 131072);
 
 // For every request. `url` has the origin that the server is configured with.
-// `headers` is an array of [name, value] with every line as received.
+// `headers` is an array of [name, value] with every line as received, and `body`
+// a Uint8Array with the whole body, such as
+// `new Uint8Array(await request.arrayBuffer())`.
 function verify(method, url, headers, body, readRecord) {
   const lines = JSON.stringify(headers);
   const signer = sage.claimedSigner(lines); // not verified yet
   const { json, readAt } = readRecord(signer);
-  sage.checkRequest(
-    guard,
-    new sage.WasmHttpRequest(method, url, lines, body),
-    new sage.WasmHttpCheck(signer, now(), 300, 60),
-    new sage.WasmRecord(json, readAt, 60),
-  );
+  const made = [];
+  const keep = (object) => {
+    made.push(object);
+    return object;
+  };
+  try {
+    sage.checkRequest(
+      guard,
+      keep(new sage.WasmHttpRequest(method, url, lines, body)),
+      keep(new sage.WasmHttpCheck(signer, now(), 300, 60)),
+      keep(new sage.WasmRecord(json, readAt, 60)),
+    );
+  } finally {
+    made.forEach((object) => object.free());
+  }
   return signer; // now it is
 }
+
+// Why a request was refused, for the local log only. The answer is 401 and
+// `authentication failed` in every case.
+function whyRefused(error) {
+  const why = `${error.reason ?? error.message}: ${error.detail ?? ''}`;
+  error.free?.(); // an error of the package
+  return why;
+}
 ```
+
+`verifyAgentCard` and `jcsCanonicalizeSigned` take the received JSON as bytes too.
+Pass those of the body, `new Uint8Array(await response.arrayBuffer())`, and not
+`text()`, which drops a byte order mark and replaces what is not UTF-8.
 
 `claimedSigner` is for requests. A client knows which agent answers and passes
 that DID to `checkResponse`, not the one that the response names. `readAt` is in
 whole seconds, rounded down; `now` has its fraction.
 
-When it throws, answer 401 and `authentication failed`, and write
-`error.reason` and `error.detail` to the local log only. In C, the same text is
+When a check throws, answer 401 and `authentication failed`, and write
+`error.reason` and `error.detail` to the local log only. An error without a
+`reason` is a fault of the host and not of the peer. In C, the same text is
 in `sage_last_error`; `examples/ffi/basic.c` shows a whole check. The members of
 the record are listed at `SageRecord` in `include/sage_crypto.h`.
 
@@ -289,7 +355,7 @@ SAGE_SPEC_V1_VECTORS=../sage-spec/v1/vectors cargo test --test verifier_level_ve
 # ... through C
 SAGE_SPEC_V1_VECTORS=../sage-spec/v1/vectors cargo test --features ffi --test ffi_checks
 # ... through WebAssembly in Node, after wasm-pack build
-SAGE_SPEC_V1_VECTORS=../sage-spec/v1/vectors node --test tests/wasm/vectors.test.mjs
+SAGE_SPEC_V1_VECTORS=../sage-spec/v1/vectors node --test tests/wasm/*.test.mjs
 ```
 
 ## Integration with Go
@@ -368,7 +434,6 @@ Run with `cargo run --example <name>`:
 - **FFI Example**: `examples/ffi/basic.c` - Complete C integration example
 - **WASM Example**: `examples/wasm/index.html` - Browser-based cryptographic operations
 - **Advanced WASM**: `examples/wasm/advanced.html` - HTTP signing and advanced features
-- **Python Integration**: `examples/python/basic_usage.py` - Python FFI bindings
 
 ## Performance
 
