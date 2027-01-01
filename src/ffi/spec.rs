@@ -1,6 +1,5 @@
 //! FFI functions for the remaining sage-spec surfaces: JCS canonicalisation,
-//! `did:sage` validation, key proof of possession, agent card verification
-//! and session records.
+//! `did:sage` validation, key proof of possession and session records.
 //!
 //! Output buffers follow the library convention: the caller passes a buffer
 //! and its capacity in the in/out length; on a too-small buffer the required
@@ -128,28 +127,6 @@ pub unsafe extern "C" fn sage_key_pop_verify(
         input(key_data, key_len),
         input(proof, proof_len),
     ) {
-        Ok(()) => SageErrorCode::Success.into(),
-        Err(e) => {
-            let msg = format!("{e}");
-            fail_with(SageErrorCode::VerificationFailed, &msg)
-        }
-    }
-}
-
-/// Parse an A2A agent card and verify its proof.
-///
-/// # Safety
-/// `json` must point to `json_len` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn sage_a2a_card_verify(
-    json: *const c_uchar,
-    json_len: size_t,
-) -> SageResult {
-    let card = match crate::did::A2AAgentCard::from_json(input(json, json_len)) {
-        Ok(c) => c,
-        Err(e) => return fail(e),
-    };
-    match card.verify_proof() {
         Ok(()) => SageErrorCode::Success.into(),
         Err(e) => {
             let msg = format!("{e}");

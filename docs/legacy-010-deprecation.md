@@ -54,6 +54,7 @@ input.
 | 0.9.0 | 0.10.0 | Difference |
 |---|---|---|
 | `did::Did`, `did::parse_did`, `did::validate_did`, `did::parse_chain` | `did::parse_did_010`, `did::parse_did_url_010` | 0.9.0 has the chains `ethereum`/`eth` and `solana`/`sol`; 0.10.0 has `web` and `eip155` |
+| `did::CardVerifier`, `did::sign_card` | none in this crate | 0.9.0 agent cards, verified against the registry record |
 | `jcs::canonicalize`, `jcs::SignedObject` | `guard010::canonicalize`, `guard010::canonical_manifest` | `canonicalize` is RFC 8785 for any JSON and normalizes `-0`; `SignedObject` applies the limits of 0.9.0 for received signed JSON |
 
 ### C. Legacy with no 0.10.0 replacement (decision needed before deprecating)
@@ -63,7 +64,6 @@ input.
 | `rfc9421` signer, verifier and replay guard | 0.10.0 only provides session-bound HTTP (`completion010` HTTP methods) |
 | `did` resolvers, `DIDResolver`, key resolvers | `registry010::Gate` needs a trusted Source; it is not a network resolver |
 | `did` key proof-of-possession (`pop_challenge`, `generate_key_pop`, `verify_key_pop`) | `registry010::pop_challenge010` builds challenge bytes only |
-| `A2AAgentCard` proof | No 0.10.0 card verifier |
 | `SessionManager` | No one-to-one replacement |
 | FFI/WASM legacy functions | Need a C/JS surface decision and a minor-version bump |
 

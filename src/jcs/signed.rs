@@ -7,8 +7,9 @@
 //! assert!(matches!(object.get("did").unwrap(), Some(Value::String(_))));
 //! ```
 
-use super::{parse_within, write_object, Limits, Value};
+use super::{parse_within, write_object, Limits, Read, Refusal, Value};
 use crate::error::{Error, Result};
+use crate::rejection::{Reason, Rejection};
 
 /// Largest signed JSON text, in bytes.
 const MAX_SIGNED_BYTES: usize = 64 * 1024;
@@ -38,17 +39,32 @@ impl SignedObject {
     /// names of one object that are equal or differ only in the case of ASCII
     /// letters.
     pub fn parse(text: &[u8]) -> Result<Self> {
+        Ok(Self::read(text)?)
+    }
+
+    /// [`SignedObject::parse`] for a message that is refused in one way.
+    pub(crate) fn receive(text: &[u8]) -> std::result::Result<Self, Rejection> {
+        Ok(Self::read(text)?)
+    }
+
+    fn read(text: &[u8]) -> Read<Self> {
+        let refuse = |reason, what| Refusal {
+            reason,
+            what,
+            at: None,
+        };
         if text.len() > MAX_SIGNED_BYTES {
-            return Err(Error::ValidationError(
-                "jcs: signed JSON exceeds 64 KiB".into(),
-            ));
+            return Err(refuse(Reason::TooLarge, "signed JSON exceeds 64 KiB"));
         }
         match parse_within(text, SIGNED)? {
             Value::Object(members) => Ok(SignedObject { members }),
-            _ => Err(Error::ValidationError(
-                "jcs: signed JSON must be an object".into(),
-            )),
+            _ => Err(refuse(Reason::Malformed, "signed JSON must be an object")),
         }
+    }
+
+    /// The top-level members, in the order of the text.
+    pub(crate) fn members(&self) -> &[(String, Value)] {
+        &self.members
     }
 
     /// The top-level member `name`, if the object has it. A member whose name

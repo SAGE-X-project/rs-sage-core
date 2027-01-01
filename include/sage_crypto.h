@@ -647,14 +647,6 @@ SageResult sage_key_pop_verify(enum SageKeyType key_type,
                                size_t proof_len);
 
 /**
- * Parse an A2A agent card and verify its proof.
- *
- * # Safety
- * `json` must point to `json_len` bytes.
- */
-SageResult sage_a2a_card_verify(const unsigned char *json, size_t json_len);
-
-/**
  * Session id for a seed and label (`base64url(SHA-256(label || seed)[0:16])`).
  *
  * # Safety

@@ -8,7 +8,8 @@
 //! assert_eq!(id, "0xabc:42");
 //! ```
 
-pub mod a2a;
+pub mod card;
+pub(crate) mod eligible;
 pub mod identifier;
 pub mod proof;
 pub mod record;
@@ -22,7 +23,7 @@ use crate::error::{Error, Result};
 pub use crate::hpke::types::{
     AgentDID as DID, DIDDocument, DIDResolutionResult, VerificationMethod, VerificationReference,
 };
-pub use a2a::{A2AAgentCard, A2AEndpoint, A2AProof, A2APublicKey, CardMetadata};
+pub use card::{sign_card, CardService, CardVerifier, VerifiedCard};
 pub use identifier::{Did, KeyRef};
 pub use proof::{generate_key_pop, pop_challenge, verify_key_pop};
 pub use record::{evaluate, Agent, KeyEntry, Record, RecordResolver, ResolvedRecord};

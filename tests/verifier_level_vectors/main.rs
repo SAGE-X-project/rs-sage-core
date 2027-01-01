@@ -4,12 +4,11 @@
 //!
 //! ```text
 //! SAGE_SPEC_V1_VECTORS=<sage-spec>/v1/vectors \
-//!     cargo test --test verifier_level_vectors -- --include-ignored --nocapture
+//!     cargo test --test verifier_level_vectors -- --nocapture
 //! ```
 //!
 //! Without the variable the files are read from `.sage-spec/v1/vectors` (CI
-//! checkout), else from `../sage-spec/v1/vectors`. Suites that the crate does
-//! not pass yet are ignored.
+//! checkout), else from `../sage-spec/v1/vectors`.
 //!
 //! Every vector gets one of three outcomes, and each is printed with its
 //! reason:
@@ -202,7 +201,6 @@ fn rfc9421_vectors() {
 }
 
 #[test]
-#[ignore = "not complete yet; run with --ignored"]
 fn did_vectors() {
     run_suite("did", "did", did::did);
 }

@@ -8,7 +8,7 @@ use super::target::is_normal_authority;
 use super::{algorithm_for, ReceivedSignature, SignatureParams};
 use crate::clock::{self, Clock, SystemClock};
 use crate::crypto::{PublicKey, Signature, Verifier as _};
-use crate::did::record::evaluate_within;
+use crate::did::record::resolve_agent;
 use crate::did::{Did, KeyRef, RecordResolver};
 use crate::error::{Error, Result};
 use crate::rejection::{Reason, Rejection};
@@ -329,17 +329,11 @@ impl HttpVerifier {
 
     /// Step 4: the key that the registry record of `did` gives.
     fn resolve(&self, did: &Did) -> std::result::Result<PublicKey, Rejection> {
-        let resolved = self
-            .resolver
-            .resolve(did)
-            .map_err(|_| Rejection::new(Reason::Resolution, "the resolver gave no record"))?;
-        let now = clock::read(&*self.settings.clock)?;
-        let agent = evaluate_within(
+        let (agent, _) = resolve_agent(
+            &*self.resolver,
             did,
-            &resolved.record,
-            resolved.read_at,
-            i64::try_from(now.as_secs()).unwrap_or(i64::MAX),
-            self.settings.max_resolution_age.as_secs(),
+            &*self.settings.clock,
+            self.settings.max_resolution_age,
         )?;
         Ok(agent.signing_key().clone())
     }

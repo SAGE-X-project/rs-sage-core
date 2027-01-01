@@ -39,6 +39,11 @@
   the canonical bytes that the commitment hashes. Hosts no longer need the
   lenient `jcs::canonicalize` for manifests; `guard010::canonicalize` is not a
   replacement because its general member limit is lower.
+- `did::CardVerifier` verifies an agent card against the registry record of its
+  DID (sage-spec 0.9.0-draft.1.1, 07 §3) and gives a `did::VerifiedCard` with
+  the keys and the endpoint of the record. Say whose card you asked for.
+- `did::sign_card` makes the card of an agent from its registry record and
+  signs it. It returns the JSON text to publish.
 - `did::Did`, a parsed `did:sage` DID that prints and compares in canonical
   form, and `did::KeyRef`, a `keyid` of a DID and an optional `#key-<n>`.
 - `did::evaluate` decides what the registry record of an agent can be used for
@@ -129,6 +134,11 @@
   message that has a signature is not signed again.
 - `X-SAGE-DID` must name the DID of `keyid` in requests and in responses. They
   are compared in canonical form.
+- An agent card has exactly the members of sage-spec 0.9.0-draft.1.1, 07 §1 and
+  §2, and at most 32 keys and 32 services. The `controller` of every key is the
+  DID of the card, both encodings of a key are the same bytes with the hex in
+  lower case, and the `MessageService` comes first and is the endpoint of the
+  record.
 - `jcs::canonicalize`, `sage_jcs_canonicalize` and `jcsCanonicalize` read 128
   levels of nesting and refuse deeper JSON.
 - The C functions refuse a NULL buffer with a length that is not 0, and a
@@ -157,6 +167,10 @@
   and `sage_http_verifier_verify_response`. WebAssembly: `WasmHttpVerifier` and
   `WasmVerifyOptions`. They took a public key and no registry record. Verify in
   Rust or with the Go core until functions that take a record replace them.
+- `did::{A2AAgentCard, A2AProof, A2APublicKey, A2AEndpoint, CardMetadata}` and
+  the module `did::a2a`, and with them `sage_a2a_card_verify` in C and
+  `verifyAgentCard` in WebAssembly. They checked a card without the registry.
+  Use `did::CardVerifier` and `did::sign_card`.
 - The module `validation`, which nothing in the crate used. `did::Did::parse`
   and `HttpVerifier` apply the limits of the specification.
 

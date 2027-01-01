@@ -29,7 +29,8 @@ Core cryptographic library for SAGE (Secure Agent Guarantee Engine) written in R
 
 - **did:sage and A2A agent cards** (sage-spec 06, 07)
   - `did:sage:<ethereum|solana>:<identifier>` parsing with chain aliases
-  - Key proof of possession (`SAGE-PoP:`), agent card proof over JCS
+  - Key proof of possession (`SAGE-PoP:`)
+  - Agent cards: signed from the registry record of an agent and verified against it
   - DID Document helpers and memory resolvers
   - Registry-backed resolution is provided by the Go core and gateway, not by this crate
 

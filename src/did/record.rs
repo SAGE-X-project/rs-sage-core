@@ -6,9 +6,11 @@
 //! record can be used for.
 
 use super::{verify_key_pop, Did};
+use crate::clock::{self, Clock};
 use crate::crypto::{KeyType, PublicKey};
 use crate::error::Result;
 use crate::rejection::{Reason, Rejection};
+use std::time::Duration;
 
 /// Longest `name`, in bytes.
 const MAX_NAME: usize = 256;
@@ -96,6 +98,11 @@ pub struct ResolvedRecord {
 /// one registry that is configured for the chain. It returns an error for an
 /// unknown DID and when the registry cannot be read, never an older record
 /// instead. It limits the time of a read itself.
+///
+/// It also writes its errors to the log of the host. The text of an error goes
+/// no further: the message is refused with [`Reason::Resolution`] and the
+/// detail `the resolver gave no record`, which does not tell an unknown DID
+/// from a registry that is down.
 pub trait RecordResolver: Send + Sync {
     /// Read the record of `did`.
     fn resolve(&self, did: &Did) -> Result<ResolvedRecord>;
@@ -174,6 +181,22 @@ pub(crate) fn evaluate_within(
         signing_key: signing_key(record)?,
         kem_key: kem_key(record),
     })
+}
+
+/// Read the record of `did` and evaluate it. The time is read afterwards,
+/// because the read takes time itself.
+pub(crate) fn resolve_agent(
+    resolver: &dyn RecordResolver,
+    did: &Did,
+    clock: &dyn Clock,
+    max_age: Duration,
+) -> std::result::Result<(Agent, Record), Rejection> {
+    let ResolvedRecord { record, read_at } = resolver
+        .resolve(did)
+        .map_err(|_| Rejection::new(Reason::Resolution, "the resolver gave no record"))?;
+    let now = i64::try_from(clock::read(clock)?.as_secs()).unwrap_or(i64::MAX);
+    let agent = evaluate_within(did, &record, read_at, now, max_age.as_secs())?;
+    Ok((agent, record))
 }
 
 fn check_limits(record: &Record) -> std::result::Result<(), Rejection> {

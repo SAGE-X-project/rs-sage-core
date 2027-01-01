@@ -8,6 +8,7 @@
 mod signed;
 
 use crate::error::{Error, Result};
+use crate::rejection::{Reason, Rejection};
 
 pub use signed::SignedObject;
 
@@ -48,6 +49,32 @@ impl Limits {
     };
 }
 
+/// Why a text was not read.
+struct Refusal {
+    reason: Reason,
+    what: &'static str,
+    /// The offset in the text, when there is one.
+    at: Option<usize>,
+}
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        let what = refusal.what;
+        Error::ValidationError(match refusal.at {
+            Some(at) => format!("jcs: {what} at byte {at}"),
+            None => format!("jcs: {what}"),
+        })
+    }
+}
+
+impl From<Refusal> for Rejection {
+    fn from(refusal: Refusal) -> Self {
+        Rejection::new(refusal.reason, refusal.what)
+    }
+}
+
+type Read<T> = std::result::Result<T, Refusal>;
+
 /// Canonicalise a JSON document (sage-spec `02-jcs.md` §1). Arrays and objects
 /// may be nested 128 deep; deeper input is refused.
 ///
@@ -81,12 +108,15 @@ fn canonical_within(input: &[u8], limits: Limits) -> Result<Vec<u8>> {
 /// nesting of `text`; [`canonicalize`] and [`SignedObject::parse`] have limits
 /// of their own.
 pub fn parse(text: &str) -> Result<Value> {
-    parse_within(text.as_bytes(), Limits::NONE)
+    Ok(parse_within(text.as_bytes(), Limits::NONE)?)
 }
 
-fn parse_within(input: &[u8], limits: Limits) -> Result<Value> {
-    let text = std::str::from_utf8(input)
-        .map_err(|e| Error::ValidationError(format!("jcs: invalid UTF-8: {e}")))?;
+fn parse_within(input: &[u8], limits: Limits) -> Read<Value> {
+    let text = std::str::from_utf8(input).map_err(|e| Refusal {
+        reason: Reason::Malformed,
+        what: "invalid UTF-8",
+        at: Some(e.valid_up_to()),
+    })?;
     let mut p = Parser {
         s: text.as_bytes(),
         i: 0,
@@ -97,7 +127,7 @@ fn parse_within(input: &[u8], limits: Limits) -> Result<Value> {
     let v = p.value()?;
     p.ws();
     if p.i != p.s.len() {
-        return Err(Error::ValidationError("jcs: trailing characters".into()));
+        return Err(p.err("trailing characters"));
     }
     Ok(v)
 }
@@ -124,24 +154,32 @@ impl Parser<'_> {
         }
     }
 
-    fn err(&self, msg: &str) -> Error {
-        Error::ValidationError(format!("jcs: {msg} at byte {}", self.i))
+    fn err(&self, what: &'static str) -> Refusal {
+        self.refuse(Reason::Malformed, what)
+    }
+
+    fn refuse(&self, reason: Reason, what: &'static str) -> Refusal {
+        Refusal {
+            reason,
+            what,
+            at: Some(self.i),
+        }
     }
 
     fn peek(&self) -> Option<u8> {
         self.s.get(self.i).copied()
     }
 
-    fn expect(&mut self, lit: &str) -> Result<()> {
+    fn expect(&mut self, lit: &str) -> Read<()> {
         if self.s[self.i..].starts_with(lit.as_bytes()) {
             self.i += lit.len();
             Ok(())
         } else {
-            Err(self.err(&format!("expected {lit}")))
+            Err(self.err("unexpected character"))
         }
     }
 
-    fn value(&mut self) -> Result<Value> {
+    fn value(&mut self) -> Read<Value> {
         match self.peek() {
             Some(b'n') => self.expect("null").map(|_| Value::Null),
             Some(b't') => self.expect("true").map(|_| Value::Bool(true)),
@@ -159,7 +197,7 @@ impl Parser<'_> {
         }
     }
 
-    fn number(&mut self) -> Result<Value> {
+    fn number(&mut self) -> Read<Value> {
         let start = self.i;
         if self.peek() == Some(b'-') {
             self.i += 1;
@@ -199,7 +237,7 @@ impl Parser<'_> {
         }
     }
 
-    fn string(&mut self) -> Result<String> {
+    fn string(&mut self) -> Read<String> {
         self.expect("\"")?;
         let mut out = String::new();
         loop {
@@ -257,7 +295,7 @@ impl Parser<'_> {
         }
     }
 
-    fn hex4(&mut self) -> Result<u32> {
+    fn hex4(&mut self) -> Read<u32> {
         if self.i + 4 > self.s.len() {
             return Err(self.err("short \\u escape"));
         }
@@ -273,9 +311,9 @@ impl Parser<'_> {
     }
 
     /// Steps over the bracket that opens an array or object.
-    fn open(&mut self) -> Result<()> {
+    fn open(&mut self) -> Read<()> {
         if self.depth == self.limits.depth {
-            return Err(self.err("nesting is too deep"));
+            return Err(self.refuse(Reason::TooLarge, "nesting is too deep"));
         }
         self.depth += 1;
         self.i += 1;
@@ -283,9 +321,9 @@ impl Parser<'_> {
     }
 
     /// Whether an array or object that has `len` entries may have another.
-    fn room(&self, len: usize) -> Result<()> {
+    fn room(&self, len: usize) -> Read<()> {
         if len == self.limits.entries {
-            return Err(self.err("too many members or elements"));
+            return Err(self.refuse(Reason::TooLarge, "too many members or elements"));
         }
         Ok(())
     }
@@ -296,7 +334,7 @@ impl Parser<'_> {
         self.i += 1;
     }
 
-    fn array(&mut self) -> Result<Value> {
+    fn array(&mut self) -> Read<Value> {
         self.open()?;
         let mut items = Vec::new();
         self.ws();
@@ -320,7 +358,7 @@ impl Parser<'_> {
         }
     }
 
-    fn object(&mut self) -> Result<Value> {
+    fn object(&mut self) -> Read<Value> {
         self.open()?;
         let mut members: Vec<(String, Value)> = Vec::new();
         self.ws();
@@ -336,10 +374,10 @@ impl Parser<'_> {
             self.room(members.len())?;
             let key = self.string()?;
             if members.iter().any(|(k, _)| *k == key) {
-                return Err(self.err("duplicate object key"));
+                return Err(self.refuse(Reason::Duplicate, "duplicate object key"));
             }
             if self.limits.signed && members.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
-                return Err(self.err("object keys differ only in case"));
+                return Err(self.refuse(Reason::Duplicate, "object keys differ only in case"));
             }
             self.ws();
             self.expect(":")?;

@@ -2,13 +2,23 @@
 
 use crate::http_signatures::Receiver;
 use crate::input::{bytes, key_pair, list, text, time, unusable, Unusable};
-use crate::{differ, note, refused, refused_with, reproduced, Outcome, Vector, Verdict};
+use crate::{differ, note, refused, refused_with, reproduced, Outcome, Vector};
 use http::Request;
-use sage_crypto_core::crypto::KeyType;
-use sage_crypto_core::did::{self, A2AAgentCard, CardMetadata, KeyEntry, Record};
+use sage_crypto_core::crypto::{KeyPair, KeyType};
+use sage_crypto_core::did::{self, CardVerifier, KeyEntry, Record, RecordResolver, ResolvedRecord};
+use sage_crypto_core::jcs::SignedObject;
 use sage_crypto_core::rfc9421::{Expect, HttpSigner, ReceivedSignature};
+use sage_crypto_core::{Clock, Rejection};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// 2026-09-05T12:00:00Z, the `verify_at` of the reject vectors and the
+/// `proof_created` of the signed card.
+const CARD_TIME: i64 = 1_788_609_600;
+/// 2026-09-01T12:00:00Z, `created` of both cards.
+const CARD_CREATED: (&str, i64) = ("2026-09-01T12:00:00Z", 1_788_264_000);
 
 pub fn did(v: &Vector) -> Result<Outcome, Unusable> {
     match v.name.as_str() {
@@ -16,33 +26,52 @@ pub fn did(v: &Vector) -> Result<Outcome, Unusable> {
         "chain-aliases" => did_chains(v),
         "canonical-compare" => did_compare(v),
         "pop-ed25519" | "pop-secp256k1" => did_proof(v),
-        "a2a-card-proof-ed25519" => Ok(reproduced(
-            card(text(&v.output, "card_json")?)
-                .err()
-                .into_iter()
-                .collect(),
-        )),
+        "a2a-card-proof-ed25519" => did_card_published(v),
         "a2a-card-proof-secp256k1" => did_card_signed(v),
-        // Refused when the card is compared with the resolved record (07 §3).
-        "card-key-not-registered" | "card-agent-inactive" | "card-endpoint-differs" => {
-            Err(unusable("no public function compares a card with a record"))
-        }
         _ if v.input.get("did").is_some() && v.is_reject() => {
             let parsed = did::parse_did(text(&v.input, "did")?);
             Ok(refused(parsed.map(|_| ()).map_err(|e| e.to_string())))
         }
         _ if v.input.get("card_json").is_some() && v.is_reject() => {
-            Ok(refused(card(text(&v.input, "card_json")?)))
+            let record = registry_record(&v.input["record"])?;
+            let at = time(&v.input, "verify_at")?;
+            let verdict = check_card(text(&v.input, "card_json")?, record, at)?;
+            refused_with(text(&v.output, "code")?, verdict)
         }
         _ if v.input.get("record").is_some() => did_record(v),
         _ => Err(unusable("unknown vector")),
     }
 }
 
-/// The check of a received card: parse it and verify its proof.
-fn card(json: &str) -> Verdict {
-    let card = A2AAgentCard::from_json(json.as_bytes()).map_err(|e| e.to_string())?;
-    card.verify_proof().map_err(|e| e.to_string())
+/// Verify the received card of the agent of `record`, which is read at the
+/// time of the verification.
+fn check_card(json: &str, record: Record, at: i64) -> Result<Result<(), Rejection>, Unusable> {
+    let wanted = did::Did::parse(&record.did).map_err(|e| unusable(e.to_string()))?;
+    let at = Duration::from_secs(at.try_into().map_err(|_| unusable("a time before 1970"))?);
+    let verifier = CardVerifier::new(Arc::new(Registry(record, at))).with_clock(Arc::new(At(at)));
+    let verdict = verifier.verify(json.as_bytes(), Some(&wanted));
+    Ok(verdict.map(|_| ()))
+}
+
+/// A clock that stands still.
+struct At(Duration);
+
+impl Clock for At {
+    fn now(&self) -> sage_crypto_core::Result<Duration> {
+        Ok(self.0)
+    }
+}
+
+/// A registry that gives one record for every DID, read at one time.
+struct Registry(Record, Duration);
+
+impl RecordResolver for Registry {
+    fn resolve(&self, _: &did::Did) -> sage_crypto_core::Result<ResolvedRecord> {
+        Ok(ResolvedRecord {
+            record: self.0.clone(),
+            read_at: self.1.as_secs() as i64,
+        })
+    }
 }
 
 /// The signing key of a record that is read at the time of the evaluation.
@@ -98,6 +127,8 @@ fn registry_record(record: &Value) -> Result<Record, Unusable> {
         .collect::<Result<_, Unusable>>()?;
     Ok(Record {
         did: text(record, "did")?.into(),
+        // Only the records of the card vectors have one.
+        endpoint: text(record, "endpoint").unwrap_or_default().into(),
         is_active: flag(record, "is_active")?,
         keys,
         ..Record::default()
@@ -207,45 +238,80 @@ fn did_proof(v: &Vector) -> Result<Outcome, Unusable> {
     Ok(reproduced(out))
 }
 
-/// The card of an agent without capabilities in its record (07 §1), signed.
-/// The description is not in the input; it is read from the published card.
-fn did_card_signed(v: &Vector) -> Result<Outcome, Unusable> {
-    let mut out = Vec::new();
-    let want = text(&v.output, "card_json")?;
-    let want_card: Value = serde_json::from_str(want).map_err(|e| unusable(e.to_string()))?;
-    let key = key_pair(text(&v.input, "scalar_label")?)?;
+/// The record that the input of a card vector describes: the signing key of
+/// `key` and the X25519 key of `kem_label`.
+fn card_record(v: &Vector, key: &KeyPair) -> Result<Record, Unusable> {
+    let (created, seconds) = CARD_CREATED;
+    if text(&v.input, "created")? != created {
+        return Err(unusable("another created than the known one"));
+    }
+    let did = text(&v.input, "did")?;
     let kem: [u8; 32] = Sha256::digest(text(&v.input, "kem_label")?.as_bytes()).into();
     let kem = x25519_dalek::x25519(kem, x25519_dalek::X25519_BASEPOINT_BYTES);
-    let mut made = A2AAgentCard::from_metadata(&CardMetadata {
-        did: text(&v.input, "did")?.into(),
+    let signing = KeyEntry {
+        key_type: match key.key_type() {
+            KeyType::Secp256k1 => KeyEntry::SECP256K1,
+            _ => KeyEntry::ED25519,
+        },
+        key_data: key.public_key_bytes(),
+        signature: did::generate_key_pop(did, key).map_err(|e| unusable(e.to_string()))?,
+        ..KeyEntry::default()
+    };
+    let kem = KeyEntry {
+        key_type: KeyEntry::X25519,
+        key_data: kem.to_vec(),
+        ..KeyEntry::default()
+    };
+    Ok(Record {
+        did: did.into(),
         name: text(&v.input, "name")?.into(),
-        description: text(&want_card, "description")?.into(),
+        // Not in the input.
+        description: "SAGE test vector agent".into(),
         endpoint: text(&v.input, "endpoint")?.into(),
-        keys: vec![
-            (Some(KeyType::Secp256k1), key.public_key_bytes()),
-            (None, kem.to_vec()),
-        ],
-        capabilities: Vec::new(),
-        created: text(&v.input, "created")?.into(),
-        updated: text(&v.input, "created")?.into(),
-    });
-    made.sign(&key, 1).map_err(|e| unusable(e.to_string()))?;
-    let input = made
-        .canonical_bytes()
+        keys: vec![signing, kem],
+        is_active: true,
+        created_at: seconds,
+        updated_at: seconds,
+        ..Record::default()
+    })
+}
+
+fn did_card_published(v: &Vector) -> Result<Outcome, Unusable> {
+    let key = key_pair(text(&v.input, "seed_label")?)?;
+    let record = card_record(v, &key)?;
+    let verdict = check_card(text(&v.output, "card_json")?, record, CARD_TIME)?;
+    let refusal = verdict.err().map(|e| format!("refused: {}", e.detail()));
+    Ok(reproduced(refusal.into_iter().collect()))
+}
+
+/// The card of an agent without capabilities in its record (07 §1), signed.
+fn did_card_signed(v: &Vector) -> Result<Outcome, Unusable> {
+    let mut out = Vec::new();
+    let key = key_pair(text(&v.input, "scalar_label")?)?;
+    let record = card_record(v, &key)?;
+    if text(&v.input, "proof_created")? != "2026-09-05T12:00:00Z" {
+        return Err(unusable("another proof_created than the known one"));
+    }
+    let at = At(Duration::from_secs(CARD_TIME as u64));
+    let resolved = ResolvedRecord {
+        record: record.clone(),
+        read_at: CARD_TIME,
+    };
+    let made = did::sign_card(&resolved, &key, &at).map_err(|e| unusable(e.to_string()))?;
+    let input = SignedObject::parse(made.as_bytes())
+        .and_then(|card| card.canonical_without("proof"))
         .map_err(|e| unusable(e.to_string()))?;
     let input = String::from_utf8_lossy(&input).into_owned();
+    let want = text(&v.output, "card_json")?;
     differ(
         &mut out,
         "signing_input",
         &input,
         text(&v.output, "signing_input")?,
     );
-    if let Some(proof) = &mut made.proof {
-        proof.created = text(&v.input, "proof_created")?.into();
+    differ(&mut out, "card_json", &made, want);
+    if let Err(e) = check_card(want, record, CARD_TIME)? {
+        out.push(format!("refused: {}", e.detail()));
     }
-    let json = made.to_json().map_err(|e| unusable(e.to_string()))?;
-    let json = sage_crypto_core::jcs::canonicalize(&json).map_err(|e| unusable(e.to_string()))?;
-    differ(&mut out, "card_json", &String::from_utf8_lossy(&json), want);
-    note(&mut out, "verify", card(want));
     Ok(reproduced(out))
 }

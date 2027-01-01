@@ -1,5 +1,4 @@
-//! WASM bindings for JCS, `did:sage`, proofs of possession, agent cards and
-//! session records.
+//! WASM bindings for JCS, `did:sage`, proofs of possession and session records.
 // Stable WASM surface keeps the legacy functions; deprecated items are used on purpose.
 #![allow(deprecated)]
 
@@ -48,14 +47,6 @@ pub fn verify_key_pop(
     proof: &[u8],
 ) -> WasmResult<()> {
     crate::did::verify_key_pop(did, key_type.into(), key_data, proof).map_err(Into::into)
-}
-
-/// Parse an A2A agent card and verify its proof.
-#[wasm_bindgen(js_name = verifyAgentCard)]
-pub fn verify_agent_card(json: &str) -> WasmResult<()> {
-    crate::did::A2AAgentCard::from_json(json.as_bytes())?
-        .verify_proof()
-        .map_err(Into::into)
 }
 
 /// Session id for a seed and label.
