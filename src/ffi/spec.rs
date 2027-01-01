@@ -60,7 +60,9 @@ pub unsafe extern "C" fn sage_jcs_canonicalize(
     }
 }
 
-/// Whether `did` is a well-formed `did:sage:<chain>:<identifier>`.
+/// Whether `did` is a well-formed `did:sage:<chain>:<identifier>` of at most
+/// 256 bytes: non-empty segments of letters, digits, `-`, `.`, `_` and `~`,
+/// separated by `:`. A DID with a fragment is refused.
 ///
 /// # Safety
 /// `did` must be a NUL-terminated string.

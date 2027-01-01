@@ -25,7 +25,6 @@
 ### Deprecated
 - Legacy APIs with a SAGE 0.10.0 replacement carry `#[deprecated(since = "0.4.0")]`
   (docs/legacy-010-deprecation.md, class A) and keep their behavior:
-  - `did::parse_did`, `did::validate_did`, `did::parse_chain` -> `did::parse_did_010`, `did::parse_did_url_010`
   - `jcs::canonicalize` -> `guard010::canonicalize` (or `guard010::canonical_manifest`)
   - `hpke::combine_secrets`, `make_ack_tag`, `verify_ack_tag`, `derive_traffic_keys`, `InfoBuilder`, `DefaultInfoBuilder` -> `combine_secrets_010`, `make_ack_tag_010`, `verify_ack_tag_010`, `build_domains_010`
   - `HpkeClient*`, `HpkeServer*`, `NonceStore` -> `hpke::completion010::CompletionEndpoint010`, `ReplayStore010`, `ReplayJournal010`
@@ -41,6 +40,8 @@
   the canonical bytes that the commitment hashes. Hosts no longer need the
   lenient `jcs::canonicalize` for manifests; `guard010::canonicalize` is not a
   replacement because its general member limit is lower.
+- `did::Did`, a parsed `did:sage` DID that prints and compares in canonical
+  form, and `did::KeyRef`, a `keyid` of a DID and an optional `#key-<n>`.
 
 ### Changed (behavior)
 - Signatures have one encoding per algorithm, in Rust, C and WebAssembly
@@ -58,6 +59,13 @@
   `WasmPublicKey.fromBytes` refuse Ed25519 keys that are of small order or not
   canonically encoded. secp256k1 keys may also be 64 bytes `X || Y`. SEC1
   encodings other than compressed and uncompressed are refused.
+- `did::parse_did`, `did::validate_did`, `sage_did_validate` and `parseDid`
+  accept the grammar of sage-spec 0.9.0-draft.1.1, 06 §1: at most 256 bytes,
+  and an identifier of non-empty segments of letters, digits, `-`, `.`, `_` and
+  `~`, separated by `:`. Cut the fragment off a `keyid` before you pass it, or
+  use `did::KeyRef`.
+- `VerifyOptions::expected_did` is compared in canonical form, so that
+  `did:sage:eth:…` also names `did:sage:ethereum:…`.
 - HTTP message signatures, in Rust, C and WebAssembly:
   - An absent body counts as an empty one. A message that covers the
     `Content-Digest` of a body that is not empty is refused when the caller

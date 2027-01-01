@@ -111,8 +111,8 @@ fn did_compare(v: &Vector) -> Result<Outcome, Unusable> {
     let mut out = Vec::new();
     let (a, b) = (text(&v.input, "a")?, text(&v.input, "b")?);
     for (input, member) in [(a, "canonical_a"), (b, "canonical_b")] {
-        let canonical = did::parse_did(input)
-            .map(|(chain, identifier)| did::generate_did(chain, &identifier))
+        let canonical = did::Did::parse(input)
+            .map(|did| did.to_string())
             .unwrap_or_default();
         differ(&mut out, member, &canonical, text(&v.output, member)?);
     }

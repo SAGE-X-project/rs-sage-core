@@ -700,7 +700,9 @@ SageResult sage_jcs_canonicalize(const unsigned char *input_ptr,
                                  size_t *out_len);
 
 /**
- * Whether `did` is a well-formed `did:sage:<chain>:<identifier>`.
+ * Whether `did` is a well-formed `did:sage:<chain>:<identifier>` of at most
+ * 256 bytes: non-empty segments of letters, digits, `-`, `.`, `_` and `~`,
+ * separated by `:`. A DID with a fragment is refused.
  *
  * # Safety
  * `did` must be a NUL-terminated string.

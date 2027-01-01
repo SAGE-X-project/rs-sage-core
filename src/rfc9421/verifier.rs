@@ -3,8 +3,7 @@
 
 use crate::clock;
 use crate::crypto::{PublicKey, Signature, Verifier as CryptoVerifier};
-#[allow(deprecated)] // the did:sage parser of 0.9.0, which 0.10.0 replaces
-use crate::did::parse_did;
+use crate::did::Did;
 use crate::error::{Error, Result};
 use crate::rfc9421::canonicalize::{
     build_signature_base, canonicalize_request, canonicalize_response, verify_content_digest,
@@ -39,7 +38,8 @@ pub struct VerifyOptions {
     pub require_nonce: bool,
     /// Skip the replay check even when a guard is configured.
     pub disable_replay_check: bool,
-    /// The DID the `keyid` must carry (`did` or `did#fragment`).
+    /// The DID the `keyid` must carry (`did` or `did#fragment`), compared in
+    /// canonical form.
     pub expected_did: Option<String>,
     /// The exact `keyid` expected.
     pub expected_key_id: Option<String>,
@@ -328,9 +328,8 @@ fn check_sage_did(headers: &HeaderMap, params: &SignatureParams) -> Result<()> {
 
 /// Whether two DIDs are equal in canonical form (`06-did-sage.md` §2): the
 /// chain name may be an alias or in another case, the identifier is exact.
-#[allow(deprecated)] // the did:sage parser of 0.9.0, which 0.10.0 replaces
 fn same_did(a: &str, b: &str) -> bool {
-    a == b || matches!((parse_did(a), parse_did(b)), (Ok(a), Ok(b)) if a == b)
+    a == b || matches!((Did::parse(a), Did::parse(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 fn covers_content_digest(member: &SignatureInputMember) -> bool {
@@ -395,7 +394,10 @@ fn check_params(
         }
     }
     if let Some(did) = &opts.expected_did {
-        if params.key_id_did() != Some(did.as_str()) {
+        if !params
+            .key_id_did()
+            .is_some_and(|signer| same_did(signer, did))
+        {
             return Err(Error::Verification(
                 "keyid does not carry the expected DID".into(),
             ));
@@ -409,6 +411,28 @@ mod tests {
     use super::*;
     use crate::crypto::{KeyPair, KeyType};
     use crate::rfc9421::HttpSigner;
+
+    #[test]
+    fn the_expected_did_is_compared_in_canonical_form() {
+        let key = KeyPair::generate(KeyType::Ed25519).unwrap();
+        let verifier = HttpVerifier::new(key.public_key().clone());
+        let verifies = |key_id: &str, did: &str| {
+            let signed = HttpSigner::new(key.clone())
+                .with_key_id(key_id)
+                .sign_request(request(), Some(b"{}"))
+                .unwrap();
+            let options = VerifyOptions::strict_request().expected_did(did);
+            verifier
+                .verify_request_with(&signed, Some(b"{}"), &options)
+                .is_ok()
+        };
+        for key_id in ["did:sage:ethereum:0xabc#key-1", "did:sage:ETH:0xabc"] {
+            assert!(verifies(key_id, "did:sage:ethereum:0xabc"));
+            assert!(verifies(key_id, "did:sage:eth:0xabc"));
+            assert!(!verifies(key_id, "did:sage:ethereum:0xABC"));
+            assert!(!verifies(key_id, "did:sage:solana:0xabc"));
+        }
+    }
 
     fn request() -> Request<()> {
         Request::builder()
