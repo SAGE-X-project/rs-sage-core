@@ -1,6 +1,7 @@
 //! WASM utility functions
 
 use super::*;
+use sha2::{Digest, Sha256};
 
 /// Generate random bytes
 #[wasm_bindgen(js_name = generateRandomBytes)]
@@ -26,21 +27,18 @@ pub fn hex_to_bytes(hex: &str) -> WasmResult<Vec<u8>> {
 
 /// Convert bytes to hex string
 #[wasm_bindgen(js_name = bytesToHex)]
-pub fn bytes_to_hex(bytes: &[u8]) -> String {
-    hex::encode(bytes)
+pub fn bytes_to_hex(bytes: &Uint8Array) -> WasmResult<String> {
+    Ok(hex::encode(super::bytes(bytes, "bytes")?))
 }
 
 /// Hash data with SHA256
 #[wasm_bindgen(js_name = sha256)]
-pub fn sha256(data: &[u8]) -> Vec<u8> {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finalize().to_vec()
+pub fn sha256(data: &Uint8Array) -> WasmResult<Vec<u8>> {
+    Ok(Sha256::digest(bytes(data, "data")?).to_vec())
 }
 
 /// Hash string with SHA256
 #[wasm_bindgen(js_name = sha256String)]
-pub fn sha256_string(data: &str) -> String {
-    hex::encode(sha256(data.as_bytes()))
+pub fn sha256_string(data: &JsString) -> WasmResult<String> {
+    Ok(hex::encode(Sha256::digest(text(data, "data")?)))
 }

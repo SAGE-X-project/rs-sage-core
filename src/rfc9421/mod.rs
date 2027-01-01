@@ -14,6 +14,8 @@ mod target;
 pub mod verifier;
 
 pub use components::{format_signature_input, SignatureComponent, SignatureParams};
+#[cfg(feature = "wasm")]
+pub(crate) use digest::check_body_length;
 pub use digest::{content_digest, verify_content_digest};
 pub use received::ReceivedSignature;
 pub use replay::{MemoryReplayGuard, ReplayError, ReplayGuard, Reservation};

@@ -16,6 +16,7 @@ use super::http::headers_from_json;
 use super::*;
 use crate::bindings::{self, At, Expected, GivenRecord, Guard, KeySource};
 use crate::did::{Agent, Did};
+use crate::jcs::SignedObject;
 use std::sync::Arc;
 
 /// Unix seconds.
@@ -233,12 +234,16 @@ pub fn check_response_with_known_key(
 #[wasm_bindgen(js_name = evaluateRecord)]
 pub fn evaluate_record(did: &str, record: &WasmRecord, now: f64) -> WasmResult<WasmAgent> {
     let now = At::new(now)?;
-    let inner = record.inner.evaluate(&Did::parse(did)?, now)?;
+    let inner = record.inner.evaluate(&Did::from_host(did)?, now)?;
     Ok(WasmAgent { inner })
 }
 
-/// Verify the agent card of `wantedDid`, the JSON text as it was received, with
-/// the record of that agent at `now` (Unix seconds), and give the agent.
+/// Verify the agent card of `wantedDid` with the record of that agent at `now`
+/// (Unix seconds), and give the agent.
+///
+/// `card` has the bytes as they were received, such as
+/// `new Uint8Array(await response.arrayBuffer())`. Do not use `text()`, which
+/// drops a byte order mark and replaces what is not UTF-8.
 ///
 /// It throws unless the parts of the card agree with each other, its proof
 /// verifies, and the record is of an active agent, lists the key of the proof
@@ -246,14 +251,23 @@ pub fn evaluate_record(did: &str, record: &WasmRecord, now: f64) -> WasmResult<W
 /// agent and the endpoint of the record, not those of the card.
 #[wasm_bindgen(js_name = verifyAgentCard)]
 pub fn verify_agent_card(
-    card: &str,
+    card: &Uint8Array,
     wanted_did: &str,
     record: &WasmRecord,
     now: f64,
 ) -> WasmResult<WasmAgent> {
-    let now = At::new(now)?;
-    let wanted = Did::parse(wanted_did)?;
-    let card = bindings::check_card(card.as_bytes(), &wanted, record.inner.clone(), now)?;
+    let card = bytes_within(card, "the card", SignedObject::check_length)?;
+    checked_card(card, wanted_did, record, now)
+}
+
+fn checked_card(
+    card: Result<Vec<u8>, Rejection>,
+    wanted_did: &str,
+    record: &WasmRecord,
+    now: f64,
+) -> WasmResult<WasmAgent> {
+    let (now, wanted) = (At::new(now)?, Did::from_host(wanted_did)?);
+    let card = bindings::check_card(&card?, &wanted, record.inner.clone(), now)?;
     Ok(WasmAgent {
         inner: card.agent().clone(),
     })
@@ -288,6 +302,10 @@ mod tests {
         WasmRecord::new(&record.to_string(), read_at, 60.0).unwrap()
     }
 
+    fn empty() -> Result<Vec<u8>, Rejection> {
+        Ok(Vec::new())
+    }
+
     fn reason<T>(result: WasmResult<T>) -> Option<String> {
         let error = result.err()?;
         let refused = error.reason().is_some();
@@ -304,7 +322,10 @@ mod tests {
             assert!(WasmReplayGuard::new(NOW, 1.0, value).is_err(), "{value}");
             assert!(WasmHttpCheck::new(DID, NOW, value, 1.0).is_err(), "{value}");
             assert!(WasmHttpCheck::new(DID, NOW, 1.0, value).is_err(), "{value}");
-            assert!(WasmHttpResponse::new(value, "[]", b"").is_err(), "{value}");
+            assert!(
+                WasmHttpResponse::with_body(value, "[]", empty()).is_err(),
+                "{value}"
+            );
         }
         assert_eq!(whole(0.0, "x").unwrap(), 0);
         for now in [MISSING, -1.0, 0.0, f64::INFINITY] {
@@ -326,7 +347,10 @@ mod tests {
         let clock = At::new(NOW).unwrap();
         let card = sign_card(&resolved, &key.inner, &clock).unwrap();
         let (record, old) = (given(&json, NOW), given(&json, NOW - 61.0));
-        let agent = verify_agent_card(&card, DID, &record, NOW).unwrap();
+        let checked = |wanted: &str, record: &WasmRecord, now| {
+            checked_card(Ok(card.clone().into()), wanted, record, now)
+        };
+        let agent = checked(DID, &record, NOW).unwrap();
         assert_eq!(agent.did(), DID);
         assert_eq!(agent.signing_key().to_hex(), key.export_public_key_hex());
         assert!(agent.kem_key().is_none());
@@ -338,7 +362,7 @@ mod tests {
             ("key-1", &record, NOW, "fault of the host"),
             (DID, &record, MISSING, "fault of the host"),
         ] {
-            let refused = reason(verify_agent_card(&card, wanted, record, now));
+            let refused = reason(checked(wanted, record, now));
             assert_eq!(refused.as_deref(), Some(want));
         }
         assert!(evaluate_record(DID, &record, NOW).is_ok());
@@ -354,13 +378,13 @@ mod tests {
         let mut signer = WasmHttpSigner::new(&key);
         signer.set_key_id(DID);
         let url = "https://agent-b.example/";
-        let asked = WasmHttpRequest::new("GET", url, "[]", b"").unwrap();
+        let asked = WasmHttpRequest::with_body("GET", url, "[]", empty()).unwrap();
         let lines = signer.sign_request(&asked).unwrap();
         assert_eq!(claimed_signer(&lines).unwrap(), DID);
-        let asked = WasmHttpRequest::new("GET", url, &lines, b"").unwrap();
-        let answer = WasmHttpResponse::new(200.0, "[]", b"").unwrap();
+        let asked = WasmHttpRequest::with_body("GET", url, &lines, empty()).unwrap();
+        let answer = WasmHttpResponse::with_body(200.0, "[]", empty()).unwrap();
         let lines = signer.sign_response(&asked, &answer).unwrap();
-        let answer = WasmHttpResponse::new(200.0, &lines, b"").unwrap();
+        let answer = WasmHttpResponse::with_body(200.0, &lines, empty()).unwrap();
         let guard = WasmReplayGuard::new(now - 3600.0, 1.0, 1.0).unwrap();
         let public = key.get_public_key();
         for (did, want) in [(OTHER, Some("peer_mismatch")), (DID, None)] {

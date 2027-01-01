@@ -5,7 +5,6 @@
 //   node --test tests/wasm/http_signatures.test.mjs
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   checkRequest,
@@ -13,8 +12,6 @@ import {
   claimedSigner,
   contentDigest,
   evaluateRecord,
-  generateKeyPop,
-  initSync,
   jcsCanonicalize,
   verifyAgentCard,
   WasmHttpCheck,
@@ -27,10 +24,7 @@ import {
   WasmReplayGuard,
   WasmSession,
 } from '../../pkg/sage_crypto_core.js';
-
-initSync({
-  module: readFileSync(new URL('../../pkg/sage_crypto_core_bg.wasm', import.meta.url)),
-});
+import { now, recordOf, refuses, rejects, utf8 } from './helpers.mjs';
 
 const DID = 'did:sage:ethereum:0x1111111111111111111111111111111111111111';
 const OTHER = 'did:sage:ethereum:0x2222222222222222222222222222222222222222';
@@ -44,58 +38,18 @@ function makeSigner(keyPair, keyId = `${DID}#key-1`) {
   return signer;
 }
 
-const now = () => Math.floor(Date.now() / 1000);
-
 const request = (lines, body = BODY, url = URL_B) =>
   new WasmHttpRequest('POST', url, JSON.stringify(lines), body);
 
 const response = (lines, body = EMPTY) =>
   new WasmHttpResponse(200, JSON.stringify(lines), body);
 
-/** The record of an active agent with one key. */
-function recordOf(keyPair, did = DID) {
-  const key = {
-    type: keyPair.keyType === WasmKeyType.Ed25519 ? 1 : 0,
-    key_data: keyPair.exportPublicKeyHex(),
-    signature: Buffer.from(generateKeyPop(did, keyPair)).toString('hex'),
-    verified: false,
-    created_at: 0,
-  };
-  return {
-    did,
-    name: '',
-    description: '',
-    endpoint: '',
-    capabilities: '',
-    owner: '',
-    is_active: true,
-    public_kem_key: '',
-    created_at: 0,
-    updated_at: 0,
-    keys: [key],
-  };
-}
-
-/** `check` must throw the error type of the package, not a trap. */
-function refuses(check, message) {
-  assert.throws(check, (error) => message.test(error.message) && error.reason === undefined);
-}
-
-/** The reason is for the log; the message does not give it. */
-function rejects(check, reason) {
-  assert.throws(check, (error) => {
-    assert.equal(error.message, 'authentication failed');
-    assert.ok(error.detail.length > 0);
-    return error.reason === reason;
-  });
-}
-
 /** What a host has when it checks a message at `time`. */
 function host(keyPair, time = now()) {
   return {
     guard: new WasmReplayGuard(time - 3600, 16, 64),
     check: new WasmHttpCheck(DID, time, 300, 60),
-    record: new WasmRecord(JSON.stringify(recordOf(keyPair)), time, 60),
+    record: new WasmRecord(JSON.stringify(recordOf(DID, keyPair)), time, 60),
   };
 }
 
@@ -164,7 +118,7 @@ test('only a message that a verifier accepts is signed', () => {
 
 test('a value that is missing or out of range is an error, not a default', () => {
   const keyPair = new WasmKeyPair(WasmKeyType.Ed25519);
-  const record = recordOf(keyPair);
+  const record = recordOf(DID, keyPair);
   const text = JSON.stringify(record);
   const given = (json) => new WasmRecord(JSON.stringify(json), 1000, 60);
 
@@ -214,8 +168,8 @@ test('a value that is missing or out of range is an error, not a default', () =>
     refuses(() => claimedSigner(headers), /array of pairs/);
   }
   refuses(() => evaluateRecord(DID, given(record)), /now/);
-  refuses(() => verifyAgentCard('{}', DID, given(record)), /now/);
-  rejects(() => verifyAgentCard('{}', DID, given(record), 1000), 'malformed');
+  refuses(() => verifyAgentCard(utf8('{}'), DID, given(record)), /now/);
+  rejects(() => verifyAgentCard(utf8('{}'), DID, given(record), 1000), 'malformed');
   rejects(() => evaluateRecord(OTHER, given(record), 1000), 'resolution');
   rejects(() => evaluateRecord(DID, given(record), 1060.001), 'resolution_stale');
   assert.equal(evaluateRecord(DID, given(record), 1060).did, DID);

@@ -20,6 +20,21 @@ const SIGNED: Limits = Limits {
     signed: true,
 };
 
+fn refuse(reason: Reason, what: &'static str) -> Refusal {
+    Refusal {
+        reason,
+        what,
+        at: None,
+    }
+}
+
+fn within_limit(length: usize) -> Read<()> {
+    if length > MAX_SIGNED_BYTES {
+        return Err(refuse(Reason::TooLarge, "signed JSON exceeds 64 KiB"));
+    }
+    Ok(())
+}
+
 /// A JSON object whose signature is to be verified.
 ///
 /// The signature input and the values to act on come from this one parse:
@@ -47,15 +62,14 @@ impl SignedObject {
         Ok(Self::read(text)?)
     }
 
+    /// Check how many bytes a text has.
+    #[cfg(feature = "wasm")]
+    pub(crate) fn check_length(length: usize) -> std::result::Result<(), Rejection> {
+        Ok(within_limit(length)?)
+    }
+
     fn read(text: &[u8]) -> Read<Self> {
-        let refuse = |reason, what| Refusal {
-            reason,
-            what,
-            at: None,
-        };
-        if text.len() > MAX_SIGNED_BYTES {
-            return Err(refuse(Reason::TooLarge, "signed JSON exceeds 64 KiB"));
-        }
+        within_limit(text.len())?;
         match parse_within(text, SIGNED)? {
             Value::Object(members) => Ok(SignedObject { members }),
             _ => Err(refuse(Reason::Malformed, "signed JSON must be an object")),

@@ -47,7 +47,12 @@ pub fn verify_content_digest(value: &str, body: &[u8]) -> Result<(), Rejection> 
 }
 
 pub(super) fn check_size(body: &[u8]) -> Result<(), Rejection> {
-    if body.len() > MAX_BODY {
+    check_body_length(body.len())
+}
+
+/// Check how many bytes a body has.
+pub(crate) fn check_body_length(length: usize) -> Result<(), Rejection> {
+    if length > MAX_BODY {
         return Err(Rejection::new(Reason::TooLarge, "the body is over 16 MiB"));
     }
     Ok(())

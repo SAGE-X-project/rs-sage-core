@@ -157,4 +157,4 @@ jobs:
     - name: Test the package in Node
       env:
         SAGE_SPEC_V1_VECTORS: .sage-spec/v1/vectors
-      run: node --test tests/wasm/http_signatures.test.mjs tests/wasm/vectors.test.mjs
+      run: node --test tests/wasm/*.test.mjs

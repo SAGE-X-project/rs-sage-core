@@ -210,12 +210,12 @@ function publishedCard(input, output) {
     created_at: 0,
   };
   record.keys.push(kem);
-  const agent = verifyAgentCard(output.card_json, input.did, given(record, CARD_TIME), CARD_TIME);
+  const agent = verifyAgentCard(utf8(output.card_json), input.did, given(record, CARD_TIME), CARD_TIME);
   assert.equal(agent.did, input.did);
   assert.equal(agent.signingKey.toHex(), key.exportPublicKeyHex());
   assert.equal(hex(agent.kemKey), kem.key_data);
   if (output.signing_input !== undefined) {
-    assert.equal(jcsCanonicalizeSigned(output.card_json, 'proof'), output.signing_input);
+    assert.equal(jcsCanonicalizeSigned(utf8(output.card_json), 'proof'), output.signing_input);
     const signature = key.signString(output.signing_input).toBytes();
     assert.equal(base58(signature), card.proof.proofValue);
   }
@@ -259,7 +259,7 @@ run('did', 44, ({ name, input, output }) => {
   } else if (input.card_json !== undefined) {
     const record = given(complete(input.record), input.verify_at);
     assert.equal(
-      refusal(() => verifyAgentCard(input.card_json, input.record.did, record, input.verify_at)),
+      refusal(() => verifyAgentCard(utf8(input.card_json), input.record.did, record, input.verify_at)),
       output.code,
     );
     assert.ok(output.reject);

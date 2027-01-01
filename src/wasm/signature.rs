@@ -27,12 +27,18 @@ impl WasmSignature {
     pub fn from_hex(key_type: WasmKeyType, hex_sig: &str) -> WasmResult<WasmSignature> {
         let bytes =
             hex::decode(hex_sig).map_err(|e| WasmError::new(format!("Invalid hex: {e}")))?;
-        Self::from_bytes(key_type, &bytes)
+        Self::import(key_type, &bytes)
     }
 
     /// Import signature from bytes
     #[wasm_bindgen(js_name = fromBytes)]
-    pub fn from_bytes(key_type: WasmKeyType, bytes: &[u8]) -> WasmResult<WasmSignature> {
+    pub fn from_bytes(key_type: WasmKeyType, bytes: &Uint8Array) -> WasmResult<WasmSignature> {
+        Self::import(key_type, &super::bytes(bytes, "bytes")?)
+    }
+}
+
+impl WasmSignature {
+    fn import(key_type: WasmKeyType, bytes: &[u8]) -> WasmResult<WasmSignature> {
         let signature = Signature::from_bytes(key_type.into(), bytes)
             .map_err(|e| WasmError::new(format!("Invalid signature: {e}")))?;
         Ok(WasmSignature { inner: signature })

@@ -2,21 +2,37 @@
 //!
 //! Header lines are a JSON array of pairs in a string, in the order of the
 //! message and with every repetition:
-//! `[["content-type","application/json"],["x-a","1"],["x-a","2"]]`. Bodies are
-//! byte arrays. `check.rs` has the functions that verify.
+//! `[["content-type","application/json"],["x-a","1"],["x-a","2"]]`. A body is a
+//! `Uint8Array` of at most 16 MiB; a longer one is not copied, and the function
+//! that signs or checks the message refuses it. `check.rs` has the functions
+//! that verify.
 
 use super::*;
 use crate::bindings;
-use crate::error::Error;
-use crate::rejection::Rejection;
-use crate::rfc9421::HttpSigner;
+use crate::rejection::Reason;
+use crate::rfc9421::{check_body_length, HttpSigner};
 use ::http::{HeaderMap, Request, Response};
 
 type Lines = Vec<(String, String)>;
 
 pub(super) fn headers_from_json(json: &str) -> WasmResult<Lines> {
-    serde_json::from_str(json)
-        .map_err(|e| WasmError::new(format!("headers must be a JSON array of pairs: {e}")))
+    let what = "headers must be a JSON array of pairs";
+    Ok(bindings::from_json(
+        json.as_bytes(),
+        what,
+        Reason::Malformed,
+    )?)
+}
+
+/// The body of a message, if it is not too long.
+type Body = Result<Vec<u8>, Rejection>;
+
+fn body(value: &Uint8Array) -> WasmResult<Body> {
+    bytes_within(value, "the body", check_body_length)
+}
+
+fn content(body: &Body) -> Result<&[u8], Rejection> {
+    body.as_deref().map_err(Clone::clone)
 }
 
 pub(super) fn header_map(lines: &Lines) -> Result<HeaderMap, Rejection> {
@@ -30,7 +46,7 @@ pub struct WasmHttpRequest {
     method: String,
     url: String,
     headers: Lines,
-    body: Vec<u8>,
+    body: Body,
 }
 
 #[wasm_bindgen]
@@ -42,22 +58,31 @@ impl WasmHttpRequest {
         method: &str,
         url: &str,
         headers_json: &str,
-        body: &[u8],
+        body: &Uint8Array,
+    ) -> WasmResult<WasmHttpRequest> {
+        Self::with_body(method, url, headers_json, self::body(body)?)
+    }
+}
+
+impl WasmHttpRequest {
+    pub(super) fn with_body(
+        method: &str,
+        url: &str,
+        headers_json: &str,
+        body: Body,
     ) -> WasmResult<WasmHttpRequest> {
         Ok(WasmHttpRequest {
             method: method.into(),
             url: url.into(),
             headers: headers_from_json(headers_json)?,
-            body: body.into(),
+            body,
         })
     }
-}
 
-impl WasmHttpRequest {
     pub(super) fn parts(&self) -> Result<Request<&[u8]>, Rejection> {
-        let headers = header_map(&self.headers)?;
+        let (headers, body) = (header_map(&self.headers)?, content(&self.body)?);
         let (method, url) = (self.method.as_bytes(), self.url.as_bytes());
-        bindings::request(method, url, headers, &self.body)
+        bindings::request(method, url, headers, body)
     }
 }
 
@@ -66,7 +91,7 @@ impl WasmHttpRequest {
 pub struct WasmHttpResponse {
     status: i64,
     headers: Lines,
-    body: Vec<u8>,
+    body: Body,
 }
 
 #[wasm_bindgen]
@@ -74,18 +99,27 @@ impl WasmHttpResponse {
     /// `headersJson` is an array of pairs and `body` the whole body as
     /// transferred.
     #[wasm_bindgen(constructor)]
-    pub fn new(status: f64, headers_json: &str, body: &[u8]) -> WasmResult<WasmHttpResponse> {
-        Ok(WasmHttpResponse {
-            status: whole(status, "status")? as i64,
-            headers: headers_from_json(headers_json)?,
-            body: body.into(),
-        })
+    pub fn new(status: f64, headers_json: &str, body: &Uint8Array) -> WasmResult<WasmHttpResponse> {
+        Self::with_body(status, headers_json, self::body(body)?)
     }
 }
 
 impl WasmHttpResponse {
+    pub(super) fn with_body(
+        status: f64,
+        headers_json: &str,
+        body: Body,
+    ) -> WasmResult<WasmHttpResponse> {
+        Ok(WasmHttpResponse {
+            status: whole(status, "status")? as i64,
+            headers: headers_from_json(headers_json)?,
+            body,
+        })
+    }
+
     pub(super) fn parts(&self) -> Result<Response<&[u8]>, Rejection> {
-        bindings::response(self.status, header_map(&self.headers)?, &self.body)
+        let (headers, body) = (header_map(&self.headers)?, content(&self.body)?);
+        bindings::response(self.status, headers, body)
     }
 }
 
@@ -145,13 +179,18 @@ impl WasmHttpSigner {
     pub fn sign_request(&self, request: &WasmHttpRequest) -> WasmResult<String> {
         let parts = request.parts().map_err(unsigned)?;
         let had_digest = parts.headers().contains_key("content-digest");
-        let signed = self.inner.sign_request(parts, Some(&request.body))?;
+        let body = *parts.body();
+        let signed = self.inner.sign_request(parts, Some(body))?;
         added_headers(had_digest, signed.headers())
     }
 
     /// Sign the response to `request`, the signed request as received, with its
     /// body. Returns the header lines to add to the response as a JSON array of
     /// pairs.
+    ///
+    /// Verify the request first (`checkRequest`). This function checks the form
+    /// of the signature fields of `request` and that the body matches
+    /// `Content-Digest`, not the signature.
     #[wasm_bindgen(js_name = signResponse)]
     pub fn sign_response(
         &self,
@@ -161,24 +200,23 @@ impl WasmHttpSigner {
         let asked = request.parts().map_err(unsigned)?;
         let parts = response.parts().map_err(unsigned)?;
         let had_digest = parts.headers().contains_key("content-digest");
-        let signed = self
-            .inner
-            .sign_response(parts, &asked, Some(&response.body))?;
+        let body = *parts.body();
+        let signed = self.inner.sign_response(parts, &asked, Some(body))?;
         added_headers(had_digest, signed.headers())
     }
 }
 
 /// `Content-Digest` header value for a body.
 #[wasm_bindgen(js_name = contentDigest)]
-pub fn content_digest(body: &[u8]) -> String {
-    crate::rfc9421::content_digest(body)
+pub fn content_digest(body: &Uint8Array) -> WasmResult<String> {
+    Ok(crate::rfc9421::content_digest(&bytes(body, "the body")?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::did::Did;
-    use crate::rfc9421::{verifier_for_tests, Expect};
+    use crate::rfc9421::{content_digest, verifier_for_tests, Expect};
 
     const DID: &str = "did:sage:ethereum:0x1234";
     const URL: &str = "https://example.com/api?x=1";
@@ -191,7 +229,11 @@ mod tests {
     }
 
     fn request(url: &str, headers: &str, body: &[u8]) -> WasmHttpRequest {
-        WasmHttpRequest::new("POST", url, headers, body).unwrap()
+        WasmHttpRequest::with_body("POST", url, headers, Ok(body.into())).unwrap()
+    }
+
+    fn response(headers: &str, body: &[u8]) -> WasmHttpResponse {
+        WasmHttpResponse::with_body(200.0, headers, Ok(body.into())).unwrap()
     }
 
     fn merged(a: &str, b: &str) -> String {
@@ -216,9 +258,8 @@ mod tests {
                 .verify_request_with_known_key(&parts, b"{}", &expect, &did, public)
                 .unwrap();
 
-            let response = WasmHttpResponse::new(200.0, HEADERS, b"ok").unwrap();
-            let added = signer.sign_response(&asked, &response).unwrap();
-            let response = WasmHttpResponse::new(200.0, &merged(HEADERS, &added), b"ok").unwrap();
+            let added = signer.sign_response(&asked, &response(HEADERS, b"ok"));
+            let response = response(&merged(HEADERS, &added.unwrap()), b"ok");
             let answer = response.parts().unwrap();
             verifier
                 .verify_response_with_known_key(&answer, b"ok", &parts, &expect, &did, public)
@@ -244,7 +285,7 @@ mod tests {
             URL,
             r#"[["x-sage-did","did:sage:ethereum:0x1235"]]"#
         ));
-        let empty = WasmHttpResponse::new(200.0, "[]", b"").unwrap();
+        let empty = response("[]", b"");
         assert!(signer
             .sign_response(&request(URL, "[]", b""), &empty)
             .is_err());

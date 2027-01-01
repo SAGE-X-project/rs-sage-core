@@ -1,11 +1,17 @@
 //! WebAssembly bindings for browser and Node.js integration
+//!
+//! Every object holds memory of the module until its `free()` is called. No
+//! function frees its arguments; the one that made an object frees it.
 
 use crate::crypto::{KeyPair, KeyType, PublicKey, Signature};
 use crate::crypto::{Signer, Verifier};
 use crate::error::Error;
 use crate::rejection::Rejection;
+use arguments::{bytes, bytes_within, text};
+use js_sys::{JsString, Uint8Array};
 use wasm_bindgen::prelude::*;
 
+mod arguments;
 pub mod check;
 pub mod formats;
 pub mod http;

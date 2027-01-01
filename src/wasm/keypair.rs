@@ -85,40 +85,58 @@ impl WasmKeyPair {
     pub fn from_private_key_hex(key_type: WasmKeyType, hex_key: &str) -> WasmResult<WasmKeyPair> {
         let bytes =
             hex::decode(hex_key).map_err(|e| WasmError::new(format!("Invalid hex: {e}")))?;
-        Self::from_private_key(key_type, &bytes)
+        Self::import(key_type, &bytes)
     }
 
     /// Import key pair from private key bytes
     #[wasm_bindgen(js_name = fromPrivateKey)]
-    pub fn from_private_key(key_type: WasmKeyType, private_key: &[u8]) -> WasmResult<WasmKeyPair> {
+    pub fn from_private_key(
+        key_type: WasmKeyType,
+        private_key: &Uint8Array,
+    ) -> WasmResult<WasmKeyPair> {
+        Self::import(key_type, &bytes(private_key, "the private key")?)
+    }
+
+    /// Sign a message
+    pub fn sign(&self, message: &Uint8Array) -> WasmResult<WasmSignature> {
+        self.sign_bytes(&bytes(message, "the message")?)
+    }
+
+    /// Sign a string message
+    #[wasm_bindgen(js_name = signString)]
+    pub fn sign_string(&self, message: &JsString) -> WasmResult<WasmSignature> {
+        self.sign_bytes(text(message, "the message")?.as_bytes())
+    }
+
+    /// Verify a signature
+    pub fn verify(&self, message: &Uint8Array, signature: &WasmSignature) -> WasmResult<bool> {
+        let message = bytes(message, "the message")?;
+        Ok(self.inner.verify(&message, &signature.inner).is_ok())
+    }
+
+    /// Verify a signature on a string message
+    #[wasm_bindgen(js_name = verifyString)]
+    pub fn verify_string(&self, message: &JsString, signature: &WasmSignature) -> WasmResult<bool> {
+        let message = text(message, "the message")?;
+        Ok(self
+            .inner
+            .verify(message.as_bytes(), &signature.inner)
+            .is_ok())
+    }
+}
+
+impl WasmKeyPair {
+    fn import(key_type: WasmKeyType, private_key: &[u8]) -> WasmResult<WasmKeyPair> {
         KeyPair::from_private_key_bytes(key_type.into(), private_key)
             .map(|keypair| WasmKeyPair { inner: keypair })
             .map_err(Into::into)
     }
 
-    /// Sign a message
-    pub fn sign(&self, message: &[u8]) -> WasmResult<WasmSignature> {
+    fn sign_bytes(&self, message: &[u8]) -> WasmResult<WasmSignature> {
         self.inner
             .sign(message)
             .map(|sig| WasmSignature { inner: sig })
             .map_err(Into::into)
-    }
-
-    /// Sign a string message
-    #[wasm_bindgen(js_name = signString)]
-    pub fn sign_string(&self, message: &str) -> WasmResult<WasmSignature> {
-        self.sign(message.as_bytes())
-    }
-
-    /// Verify a signature
-    pub fn verify(&self, message: &[u8], signature: &WasmSignature) -> bool {
-        self.inner.verify(message, &signature.inner).is_ok()
-    }
-
-    /// Verify a signature on a string message
-    #[wasm_bindgen(js_name = verifyString)]
-    pub fn verify_string(&self, message: &str, signature: &WasmSignature) -> bool {
-        self.verify(message.as_bytes(), signature)
     }
 }
 
@@ -159,25 +177,36 @@ impl WasmPublicKey {
     pub fn from_hex(key_type: WasmKeyType, hex_key: &str) -> WasmResult<WasmPublicKey> {
         let bytes =
             hex::decode(hex_key).map_err(|e| WasmError::new(format!("Invalid hex: {e}")))?;
-        Self::from_bytes(key_type, &bytes)
+        Self::import(key_type, &bytes)
     }
 
     /// Import from bytes
     #[wasm_bindgen(js_name = fromBytes)]
-    pub fn from_bytes(key_type: WasmKeyType, bytes: &[u8]) -> WasmResult<WasmPublicKey> {
-        PublicKey::from_bytes(key_type.into(), bytes)
-            .map(|key| WasmPublicKey { inner: key })
-            .map_err(Into::into)
+    pub fn from_bytes(key_type: WasmKeyType, bytes: &Uint8Array) -> WasmResult<WasmPublicKey> {
+        Self::import(key_type, &super::bytes(bytes, "bytes")?)
     }
 
     /// Verify a signature
-    pub fn verify(&self, message: &[u8], signature: &WasmSignature) -> bool {
-        self.inner.verify(message, &signature.inner).is_ok()
+    pub fn verify(&self, message: &Uint8Array, signature: &WasmSignature) -> WasmResult<bool> {
+        let message = bytes(message, "the message")?;
+        Ok(self.inner.verify(&message, &signature.inner).is_ok())
     }
 
     /// Verify a signature on a string message
     #[wasm_bindgen(js_name = verifyString)]
-    pub fn verify_string(&self, message: &str, signature: &WasmSignature) -> bool {
-        self.verify(message.as_bytes(), signature)
+    pub fn verify_string(&self, message: &JsString, signature: &WasmSignature) -> WasmResult<bool> {
+        let message = text(message, "the message")?;
+        Ok(self
+            .inner
+            .verify(message.as_bytes(), &signature.inner)
+            .is_ok())
+    }
+}
+
+impl WasmPublicKey {
+    fn import(key_type: WasmKeyType, bytes: &[u8]) -> WasmResult<WasmPublicKey> {
+        PublicKey::from_bytes(key_type.into(), bytes)
+            .map(|key| WasmPublicKey { inner: key })
+            .map_err(Into::into)
     }
 }
