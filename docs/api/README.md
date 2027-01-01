@@ -192,4 +192,3 @@ When adding new APIs:
 
 - [GitHub Issues](https://github.com/sage-x-project/rs-sage-core/issues)
 - [Security Policy](https://github.com/sage-x-project/rs-sage-core/security/policy)
-- [Contributing Guide](../../CONTRIBUTING.md)

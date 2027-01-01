@@ -335,22 +335,8 @@ on-chain resolution is done by the Go core. Removing them also dropped the
 crypto alignment step (it is optional in sage-spec and carried the only
 remaining advisory, RUSTSEC-2023-0071).
 
-### Security Audit
+### Checks
 
-**Last Audit**: 2025-10-14 (Phase 6.2 + Vulnerability Fix)
-
-**Status**: ✅ All vulnerabilities resolved
-
-**Key Findings**:
-- ✅ Core cryptographic libraries: No vulnerabilities
-- ✅ Constant-time operations: Properly implemented
-- ✅ Memory safety: Zeroizing used correctly
-- ✅ RNG: Cryptographically secure (OsRng)
-- ✅ Dependencies: RUSTSEC-2025-0009 resolved (blockchain feature removed)
-
-**Full Report**: See `docs/security_audit_phase6_2.md`
-
-**Tools Used**:
 ```bash
 # Check for dependency vulnerabilities
 cargo audit
@@ -370,7 +356,7 @@ at your option.
 
 ## Contributing
 
-Contributions are welcome! Please read our [Contributing Guide](CONTRIBUTING.md) for details.
+Contributions are welcome. Open an issue or a pull request.
 
 ## SAGE 0.10.0 record session
 
