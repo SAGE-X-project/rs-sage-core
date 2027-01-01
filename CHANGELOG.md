@@ -63,6 +63,9 @@
   `WasmPublicKey.fromBytes` refuse Ed25519 keys that are of small order or not
   canonically encoded. secp256k1 keys may also be 64 bytes `X || Y`. SEC1
   encodings other than compressed and uncompressed are refused.
+- A P-256 public key has one encoding in the same functions and in
+  `P256KeyPair::from_public_key_bytes`: 65 bytes, uncompressed SEC1. Convert a
+  33-byte compressed key before you import it.
 - `did::parse_did`, `did::validate_did`, `sage_did_validate` and `parseDid`
   accept the grammar of sage-spec 0.9.0-draft.1.1, 06 §1: at most 256 bytes,
   and an identifier of non-empty segments of letters, digits, `-`, `.`, `_` and

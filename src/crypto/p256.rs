@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 ///
 /// # Key Format
 /// - Private key: 32 bytes (scalar)
-/// - Public key: 33 bytes (compressed) or 65 bytes (uncompressed)
+/// - Public key: 65 bytes (uncompressed)
 /// - Signature: 64 bytes (r || s)
 ///
 /// # Example
@@ -89,7 +89,7 @@ impl P256KeyPair {
     /// Create a verifying-only instance from a public key
     ///
     /// # Arguments
-    /// * `bytes` - 33-byte (compressed) or 65-byte (uncompressed) public key
+    /// * `bytes` - 65-byte (uncompressed) public key
     pub fn from_public_key_bytes(bytes: &[u8]) -> Result<VerifyingKey> {
         decode_key(bytes).map_err(|reason| Error::CryptoError(reason.into()))
     }
@@ -198,9 +198,9 @@ impl P256KeyPair {
 
 pub(crate) fn decode_key(bytes: &[u8]) -> std::result::Result<VerifyingKey, &'static str> {
     match (bytes.len(), bytes.first()) {
-        (33, Some(2 | 3)) | (65, Some(4)) => VerifyingKey::from_sec1_bytes(bytes)
+        (65, Some(4)) => VerifyingKey::from_sec1_bytes(bytes)
             .map_err(|_| "P-256 public key is not a point on the curve"),
-        _ => Err("P-256 public key must be 33-byte compressed or 65-byte uncompressed SEC1"),
+        _ => Err("P-256 public key must be 65-byte uncompressed SEC1"),
     }
 }
 
@@ -247,7 +247,8 @@ mod tests {
         let compressed = pair.public_key_bytes_compressed();
         assert_eq!(compressed.len(), 33);
         assert!(matches!(compressed[0], 2 | 3));
-        let public = P256KeyPair::from_public_key_bytes(&compressed).unwrap();
+        assert!(P256KeyPair::from_public_key_bytes(&compressed).is_err());
+        let public = P256KeyPair::from_public_key_bytes(&pair.public_key_bytes()).unwrap();
         assert_eq!(public, *pair.verifying_key());
         assert_eq!(
             public.to_sec1_point(false).as_bytes(),

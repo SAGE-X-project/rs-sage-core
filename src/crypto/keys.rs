@@ -48,7 +48,7 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
 }
 
 /// Public key abstraction
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicKey {
     /// Ed25519 public key (32 bytes)
     Ed25519([u8; 32]),
@@ -129,7 +129,7 @@ impl PublicKey {
     ///   small order.
     /// - secp256k1: 33-byte compressed SEC1, 64-byte `X || Y` or 65-byte
     ///   uncompressed SEC1. All three give the same key.
-    /// - P-256: 33-byte compressed or 65-byte uncompressed SEC1.
+    /// - P-256: 65-byte uncompressed SEC1.
     ///
     /// ECDSA keys must be points on the curve and are stored uncompressed.
     pub fn from_bytes(key_type: KeyType, bytes: &[u8]) -> Result<Self> {
@@ -609,17 +609,16 @@ mod tests {
     }
 
     #[test]
-    fn p256_keys_are_sec1_points() {
+    fn p256_keys_have_one_encoding() {
         let key = KeyPair::from_private_key_bytes(KeyType::P256, &[7; 32]).unwrap();
         let full = key.public_key_bytes();
         let compressed = key.public_key().to_compressed_bytes();
-        for bytes in [&compressed, &full] {
-            let parsed = PublicKey::from_bytes(KeyType::P256, bytes).unwrap();
-            assert_eq!(parsed.to_bytes(), full);
-        }
+        let parsed = PublicKey::from_bytes(KeyType::P256, &full).unwrap();
+        assert_eq!(parsed.to_bytes(), full);
         let x = &full[1..33];
         for (name, bytes) in [
             ("point at infinity", vec![0]),
+            ("compressed", compressed),
             ("compact", [&[5], x].concat()),
             ("hybrid", [&[6 | (full[64] & 1)], &full[1..]].concat()),
             ("64 bytes", full[1..].to_vec()),
