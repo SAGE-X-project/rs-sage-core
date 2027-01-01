@@ -19,7 +19,8 @@ pub fn content_digest(body: &[u8]) -> String {
 }
 
 /// Check the value of a `Content-Digest` field against a body of at most
-/// 16 MiB. The value has exactly one member, `sha-256`, without parameters.
+/// 16 MiB. The value has exactly one member, `sha-256`, without parameters. Its
+/// base64 text is the one that [`content_digest`] writes for the same digest.
 pub fn verify_content_digest(value: &str, body: &[u8]) -> Result<(), Rejection> {
     check_size(body)?;
     let refuse = |detail| Rejection::new(Reason::Digest, detail);
@@ -27,6 +28,9 @@ pub fn verify_content_digest(value: &str, body: &[u8]) -> Result<(), Rejection> 
         parse_dictionary(value).map_err(|_| refuse("Content-Digest is not a dictionary"))?;
     let digest = match members.as_slice() {
         [member] if member.key == "sha-256" => match &member.value {
+            _ if !member.is_canonical() => {
+                return Err(refuse("the sha-256 member is not in its one serialisation"))
+            }
             Value::Item(Item {
                 value: Bare::Bytes(digest),
                 params,
@@ -89,6 +93,9 @@ mod tests {
             digest.replace("sha-256", "sha-512"),
             digest.replace("sha-256", "sha-256a"),
             digest.replace("RBNv", ""),
+            // Other spellings of the same 32 bytes.
+            digest.replace("4o=", "4o"),
+            digest.replace("4o=", "4p="),
             digest.replace(':', "\""),
             "sha-256".into(),
             "sha-256=()".into(),

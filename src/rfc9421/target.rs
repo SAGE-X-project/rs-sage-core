@@ -4,6 +4,7 @@
 use crate::error::{Error, Result};
 use crate::rejection::{Reason, Rejection};
 use http::Uri;
+use std::net::Ipv6Addr;
 
 /// An absolute `http` or `https` URI.
 #[derive(Debug)]
@@ -102,13 +103,14 @@ fn split_port(authority: &str) -> Option<(&str, Option<&str>)> {
         .then_some((host, Some(port)))
 }
 
-/// A name, or an address in brackets.
+/// A name, or an IPv6 address in brackets.
 fn is_host(host: &str) -> bool {
-    let inner = match host.strip_prefix('[') {
-        Some(rest) => rest.strip_suffix(']').unwrap_or_default(),
-        None => host,
-    };
-    !inner.is_empty() && !inner.contains(['[', ']'])
+    match host.strip_prefix('[') {
+        Some(rest) => rest
+            .strip_suffix(']')
+            .is_some_and(|address| address.parse::<Ipv6Addr>().is_ok()),
+        None => !host.is_empty() && !host.contains(['[', ']']),
+    }
 }
 
 /// Whether `uri` has only the characters of RFC 3986, and two hexadecimal
@@ -179,6 +181,12 @@ mod tests {
                 "?c?d/e",
             ),
             ("https://[::1]:8443/", "https", "[::1]:8443", "?"),
+            (
+                "https://[2001:db8::ffff:192.0.2.1]/",
+                "https",
+                "[2001:db8::ffff:192.0.2.1]",
+                "?",
+            ),
         ] {
             let target = parse(uri).unwrap();
             assert_eq!(target.uri, uri);
@@ -211,6 +219,12 @@ mod tests {
             "https://[]/",
             "https://[[::1]/",
             "https://[::1]8/",
+            "https://[a.example]/",
+            "https://[192.0.2.1]/",
+            "https://[v1.a]/",
+            "https://[1:2:3]/",
+            "https://[::1::]/",
+            "https://[::12345]/",
             "https://a.example:80a/",
             "https://a:1:2/",
             "https://a.example/%",
