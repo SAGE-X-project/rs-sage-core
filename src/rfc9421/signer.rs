@@ -321,7 +321,8 @@ mod tests {
             .uri("https://agent-b.example/mcp");
         lines
             .iter()
-            .fold(start, |b, (name, value)| b.header(*name, *value))
+            // As bytes, which can also be a value that is not ASCII
+            .fold(start, |b, (name, value)| b.header(*name, value.as_bytes()))
             .body(&b"{}"[..])
             .unwrap()
     }
