@@ -5,7 +5,7 @@ use crate::input::{bytes, key_pair, list, text, time, unusable, Unusable};
 use crate::{differ, note, refused, reproduced, Outcome, Vector, Verdict};
 use http::Request;
 use sage_crypto_core::crypto::KeyType;
-use sage_crypto_core::did::{self, A2AAgentCard, CardMetadata};
+use sage_crypto_core::did::{self, A2AAgentCard, CardMetadata, KeyEntry, Record};
 use sage_crypto_core::rfc9421::{HttpSigner, VerifyOptions};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -23,14 +23,10 @@ pub fn did(v: &Vector) -> Result<Outcome, Unusable> {
                 .collect(),
         )),
         "a2a-card-proof-secp256k1" => did_card_signed(v),
-        // Refused when the proof of possession is verified (06 §4).
-        "pop-wrong-did" | "pop-wrong-key" | "pop-secp256k1-high-s" | "pop-signed-raw-challenge" => {
-            record_proofs(&v.input["record"]).map(refused)
-        }
         // Refused when the card is compared with the resolved record (07 §3).
-        "card-key-not-registered" | "card-agent-inactive" | "card-endpoint-differs" => Err(
-            unusable("record: no public function takes a registry record"),
-        ),
+        "card-key-not-registered" | "card-agent-inactive" | "card-endpoint-differs" => {
+            Err(unusable("no public function compares a card with a record"))
+        }
         _ if v.input.get("did").is_some() && v.is_reject() => {
             let parsed = did::parse_did(text(&v.input, "did")?);
             Ok(refused(parsed.map(|_| ()).map_err(|e| e.to_string())))
@@ -38,9 +34,7 @@ pub fn did(v: &Vector) -> Result<Outcome, Unusable> {
         _ if v.input.get("card_json").is_some() && v.is_reject() => {
             Ok(refused(card(text(&v.input, "card_json")?)))
         }
-        _ if v.input.get("record").is_some() => Err(unusable(
-            "record: no public function takes a registry record",
-        )),
+        _ if v.input.get("record").is_some() => did_record(v),
         _ => Err(unusable("unknown vector")),
     }
 }
@@ -51,23 +45,69 @@ fn card(json: &str) -> Verdict {
     card.verify_proof().map_err(|e| e.to_string())
 }
 
-/// The proofs of the signing keys of a record; accepted if one verifies.
-fn record_proofs(record: &Value) -> Result<Verdict, Unusable> {
-    let did = text(record, "did")?;
-    let mut reasons = Vec::new();
-    for entry in list(record, "keys")? {
-        let kind = match time(entry, "type")? {
-            0 => KeyType::Secp256k1,
-            1 => KeyType::Ed25519,
-            _ => continue,
-        };
-        let (key, proof) = (bytes(entry, "key_data")?, bytes(entry, "signature")?);
-        match did::verify_key_pop(did, kind, &key, &proof) {
-            Ok(()) => return Ok(Ok(())),
-            Err(e) => reasons.push(e.to_string()),
-        }
+/// The signing key of a record that is read at the time of the evaluation.
+fn did_record(v: &Vector) -> Result<Outcome, Unusable> {
+    let record = registry_record(&v.input["record"])?;
+    let wanted = did::Did::parse(&record.did).map_err(|e| unusable(e.to_string()))?;
+    let agent = did::evaluate(&wanted, &record, 1, 1);
+    if v.is_reject() {
+        let code = text(&v.output, "code")?;
+        return Ok(match agent {
+            Err(e) if e.reason().as_str() != code => {
+                Outcome::Fail(format!("refused with {}, want {code}", e.reason()))
+            }
+            other => refused(other.map(|_| ()).map_err(|e| e.detail().into())),
+        });
     }
-    Ok(Err(reasons.join("; ")))
+    let mut out = Vec::new();
+    match agent {
+        Ok(agent) => {
+            let (key, kind) = (agent.signing_key(), time(&v.output, "signing_key_type")?);
+            let want = text(&v.output, "signing_key")?;
+            differ(&mut out, "signing_key", &hex::encode(key.to_bytes()), want);
+            if key.key_type() != signing_key_type(kind) {
+                out.push(format!("signing_key_type: got {:?}", key.key_type()));
+            }
+        }
+        Err(e) => out.push(format!("refused: {}", e.detail())),
+    }
+    Ok(reproduced(out))
+}
+
+fn signing_key_type(code: i64) -> KeyType {
+    if code == 0 {
+        KeyType::Secp256k1
+    } else {
+        KeyType::Ed25519
+    }
+}
+
+/// The member `record` of a vector as the registry returns it.
+fn registry_record(record: &Value) -> Result<Record, Unusable> {
+    let flag = |v: &Value, name: &str| {
+        v.get(name)
+            .and_then(Value::as_bool)
+            .ok_or_else(|| unusable(format!("no boolean member {name}")))
+    };
+    let keys = list(record, "keys")?
+        .iter()
+        .map(|entry| {
+            Ok(KeyEntry {
+                key_type: u8::try_from(time(entry, "type")?)
+                    .map_err(|e| unusable(e.to_string()))?,
+                key_data: bytes(entry, "key_data")?,
+                signature: bytes(entry, "signature")?,
+                verified: flag(entry, "verified")?,
+                ..KeyEntry::default()
+            })
+        })
+        .collect::<Result<_, Unusable>>()?;
+    Ok(Record {
+        did: text(record, "did")?.into(),
+        is_active: flag(record, "is_active")?,
+        keys,
+        ..Record::default()
+    })
 }
 
 fn did_parse(v: &Vector) -> Result<Outcome, Unusable> {

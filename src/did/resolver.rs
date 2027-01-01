@@ -1,6 +1,8 @@
 //! DID Resolver Implementation
 //!
-//! This module provides DID resolution functionality integrating with blockchain.
+//! These resolvers give DID documents. To verify signatures of an agent, read
+//! its registry record with a [`RecordResolver`](super::RecordResolver) and
+//! give it to [`evaluate`](super::evaluate).
 
 use crate::error::{Error, Result};
 pub use crate::hpke::types::{AgentDID, DIDResolver};

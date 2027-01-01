@@ -46,7 +46,7 @@ impl From<Error> for SageErrorCode {
         match err {
             Error::InvalidInput(_) => SageErrorCode::InvalidInput,
             Error::CryptoError(_) => SageErrorCode::CryptoError,
-            Error::Verification(_) => SageErrorCode::VerificationFailed,
+            Error::Verification(_) | Error::Rejected(_) => SageErrorCode::VerificationFailed,
             Error::Unsupported(_) => SageErrorCode::Unsupported,
             Error::Serialization(_) => SageErrorCode::InvalidInput,
             Error::Other(_) => SageErrorCode::UnknownError,

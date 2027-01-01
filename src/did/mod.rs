@@ -11,6 +11,7 @@
 pub mod a2a;
 pub mod identifier;
 pub mod proof;
+pub mod record;
 pub mod resolver;
 pub mod strict010;
 
@@ -24,6 +25,7 @@ pub use crate::hpke::types::{
 pub use a2a::{A2AAgentCard, A2AEndpoint, A2AProof, A2APublicKey, CardMetadata};
 pub use identifier::{Did, KeyRef};
 pub use proof::{generate_key_pop, pop_challenge, verify_key_pop};
+pub use record::{evaluate, Agent, KeyEntry, Record, RecordResolver, ResolvedRecord};
 pub use resolver::{DIDResolver, MemoryDIDResolver, MockDIDResolver};
 pub use strict010::{parse_did_010, parse_did_url_010, Did010, DidUrl010};
 

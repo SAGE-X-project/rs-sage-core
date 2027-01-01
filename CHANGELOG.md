@@ -41,6 +41,13 @@
   replacement because its general member limit is lower.
 - `did::Did`, a parsed `did:sage` DID that prints and compares in canonical
   form, and `did::KeyRef`, a `keyid` of a DID and an optional `#key-<n>`.
+- `did::evaluate` decides what the registry record of an agent can be used for
+  (sage-spec 0.9.0-draft.1.1, 06 §3 and §3.1). It gives a `did::Agent` with the
+  signing key and the KEM key, or a `Rejection`. The record (`did::Record`,
+  `did::KeyEntry`) comes from a `did::RecordResolver`, which the host
+  implements; the crate has no chain client.
+- `Rejection`, an error whose text is always `authentication failed`. Its
+  `reason()` and `detail()` are for the local log.
 - `jcs::SignedObject` reads received signed JSON by the rules of sage-spec
   0.9.0-draft.1.1, 02 §2: at most 64 KiB, 16 levels and 256 members or
   elements, no numbers, and no member names that differ only in case. It gives
