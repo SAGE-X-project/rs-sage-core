@@ -72,6 +72,47 @@ jobs:
       if: runner.os == 'Linux'
       run: make -C examples/ffi run
 
+  msrv:
+    name: Minimum Rust Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # It takes precedence over rust-toolchain.toml.
+      RUSTUP_TOOLCHAIN: 1.88.0
+      # There is no Cargo.lock: take versions of the dependencies that this
+      # version of Rust can build.
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: fallback
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v7
+
+    - name: Checkout sage-spec (test vectors)
+      uses: actions/checkout@v7
+      with:
+        repository: SAGE-X-project/sage-spec
+        # The commit of the job above.
+        ref: ea081be40c84a7ec3896e822f0c6d04b0ff3a1a2
+        path: .sage-spec
+
+    - name: Check that Cargo.toml names this version
+      run: grep -qx 'rust-version = "1.88"' Cargo.toml
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: 1.88.0
+
+    - name: Configure Rust cache
+      uses: Swatinem/rust-cache@v2
+
+    - name: Build
+      run: cargo build --all-features
+
+    - name: Tests (unit, integration, spec vectors, doctests)
+      env:
+        SAGE_SPEC_V1_VECTORS: .sage-spec/v1/vectors
+      run: cargo test --all-features
+
   wasm:
     name: WASM Package
     runs-on: ubuntu-latest
