@@ -15,7 +15,6 @@
 #![cfg_attr(not(feature = "ffi"), deny(unsafe_code))]
 
 mod clock;
-pub mod core;
 pub mod crypto;
 pub mod error;
 pub mod execution010;
@@ -38,9 +37,6 @@ pub mod ffi;
 pub mod wasm;
 
 // Re-export main types
-pub use core::{
-    Message, MessageBuilder, VerificationOptions, VerificationResult, VerificationService,
-};
 pub use crypto::{KeyPair, KeyType, PrivateKey, PublicKey, Signature};
 pub use error::{Error, Result};
 pub use formats::{KeyExporter, KeyFormat, KeyImporter};

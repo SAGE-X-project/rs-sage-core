@@ -58,9 +58,7 @@
 - The C functions refuse a NULL buffer with a length that is not 0, and an
   `expected_did` that is not valid UTF-8. Signing returns an error when a
   header it adds is not visible ASCII, in C and in WebAssembly.
-- `VerificationService` checks the message body against a covered
-  `content-digest`. Its time check and `validate_timestamp` cover the whole
-  range of `i64`.
+- `ValidationContext::validate_timestamp` covers the whole range of `i64`.
 - `X25519KeyPair::diffie_hellman` returns an error when the shared value is
   all zero, which happens for low-order peer public keys. It previously
   returned the zero value. SAGE 0.10.0 requires rejecting it; the 0.10.0
@@ -168,6 +166,10 @@
 - `tests/spec_vectors.rs` runs the sage-spec `rfc9421` suite (4/4).
 
 ### Removed
+- The `core` module with `Message`, `MessageBuilder`, `VerificationService`,
+  `VerificationOptions` and `VerificationResult`, which SAGE 0.9.0-draft.1.1
+  does not define. Sign and verify HTTP messages with `rfc9421::HttpSigner` and
+  `rfc9421::HttpVerifier`. The C and WebAssembly interfaces did not export it.
 - RSA support (`rsa` module, `KeyType::Rsa2048/Rsa4096`, RSA formats and
   RFC 9421 identifiers): optional in sage-spec, not covered by vectors, and
   the only remaining `cargo audit` finding (RUSTSEC-2023-0071).

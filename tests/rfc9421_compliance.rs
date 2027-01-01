@@ -242,3 +242,62 @@ fn test_signature_base_string_format() {
         "\"@signature-params\": (\"@method\" \"@authority\" \"@path\");created=1618884475"
     ));
 }
+
+#[test]
+fn request_verifies_only_with_the_key_that_signed_it() {
+    let kinds = [KeyType::Ed25519, KeyType::Secp256k1, KeyType::P256];
+    for kind in kinds {
+        let signing = KeyPair::generate(kind).unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri("https://example.com/message")
+            .header("x-request-id", "req-12345")
+            .body(())
+            .unwrap();
+        let signed = HttpSigner::new(signing.clone())
+            .sign_request(request, None)
+            .unwrap();
+
+        let verify = |key: &KeyPair| {
+            HttpVerifier::new(key.public_key().clone())
+                .verify_request(&signed)
+                .is_ok()
+        };
+        assert!(verify(&signing), "{kind:?}");
+        for other in kinds {
+            let other = KeyPair::generate(other).unwrap();
+            assert!(!verify(&other), "{kind:?} with {:?}", other.key_type());
+        }
+    }
+}
+
+#[test]
+fn request_without_a_readable_signature_is_refused() {
+    let key = KeyPair::generate(KeyType::Ed25519).unwrap();
+    let signed = HttpSigner::new(key.clone())
+        .sign_request(
+            Request::builder()
+                .uri("https://example.com/")
+                .body(())
+                .unwrap(),
+            None,
+        )
+        .unwrap();
+    let verify = |change: &dyn Fn(&mut http::HeaderMap)| {
+        let mut request = signed.clone();
+        change(request.headers_mut());
+        HttpVerifier::new(key.public_key().clone())
+            .verify_request(&request)
+            .is_ok()
+    };
+    assert!(verify(&|_| {}));
+    assert!(!verify(&|headers| {
+        headers.remove("signature");
+    }));
+    assert!(!verify(&|headers| {
+        headers.remove("signature-input");
+    }));
+    assert!(!verify(&|headers| {
+        headers.insert("signature", "sig1=:AQIDBAU=:".parse().unwrap());
+    }));
+}
